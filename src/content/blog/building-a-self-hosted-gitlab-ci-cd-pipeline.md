@@ -1,345 +1,147 @@
----
-title: "Building a Self-Hosted GitLab CI/CD Pipeline: From Zero to Production"
-description: "A complete, production-grade guide to setting up your own GitLab CI/CD pipeline on self-hosted infrastructure — including runners, caching, security, and scalability."
-pubDate: "2026-11-18"
-updatedDate: "2026-11-18"
-author: "Yash"
-tags: ["devops", "cloud", "security", "homelab"]
----
+## Infrastructure Prerequisites and Storage Strategy
 
-## Why Self-Host GitLab CI/CD?
+Before spinning up GitLab, you need a Kubernetes cluster. For this guide, I assume a managed K8s (EKS/GKE) or self-managed (k3s/rke2). If you are using `kind` for local dev, the advice below applies but note that the storage constraints differ significantly.
 
-In today’s DevOps landscape, organizations increasingly demand control, compliance, and customization — especially when handling sensitive code, proprietary tools, or internal workflows. While GitLab’s SaaS offering is robust, **self-hosting GitLab CI/CD** gives you:
+**Storage Class Selection:**
+GitLab requires persistent storage for the database and uploads. Do not use `emptyDir`. You need a StorageClass with ReadWriteMany (RWX) or ReadWriteOnce (RWO) depending on your volume driver. For NFS, it's RWX. For Ceph/RBD, ensure RWO is supported if you want to avoid potential data corruption issues during failovers.
 
-- Full control over infrastructure and data
-- Compliance with internal security policies
-- No vendor lock-in
-- Ability to integrate deeply with on-prem tools (LDAP, internal registries, custom monitoring)
-
-This post walks you through building a **production-grade self-hosted GitLab CI/CD pipeline** — from spinning up runners and configuring runners to securing secrets and scaling via Kubernetes.
-
----
-
-## Prerequisites
-
-Before we begin, ensure you have:
-
-- A Linux server (Ubuntu 20.04+ recommended)
-- Docker and Docker Compose (for local testing)
-- GitLab Runner installed (or using Helm in Kubernetes)
-- Kubernetes cluster (optional, but recommended for production scaling)
-- Basic familiarity with Git, Docker, and Kubernetes
-- Basic understanding of GitLab CI/CD fundamentals
-
----
-
-## Part 1: Setting Up GitLab CE (Community Edition)
-
-First, clone and install GitLab Community Edition. You can deploy it via Docker or use the official GitLab Omnibus package. For production, we recommend **Docker Compose** with persistent volumes and service discovery.
-
-### Using Docker Compose
-
-```yaml
-# docker-compose.yml
-version: '3.8'
-services:
-  gitlab:
-    image: 'gitlab/gitlab-ee:latest'
-    container_name: gitlab
-    environment:
-      - GITLAB_OMNIBUS_CONFIG=/etc/gitlab/gitlab.rb
-      - GITLAB_ROOT_PASSWORD=your_secure_password
-      - GITLAB_HOST=gitlab.yourdomain.com
-      - GITLAB_SECRETS_DB_KEY_FILE=/etc/gitlab/gitlab-secrets-db-key
-    ports:
-      - "80:80"
-      - "443:443"
-      - "22:22"
-    volumes:
-      - ./config:/etc/gitlab
-      - ./logs:/var/log/gitlab
-      - ./data:/var/opt/gitlab
-    restart: always
-```
-
-> 💡 **Note**: For production, replace `gitlab/gitlab-ee` with `gitlab/gitlab-ce` if you're using Community Edition. Also, set up SSL via Let’s Encrypt or your own certs.
-
----
-
-## Part 2: Configuring GitLab Runners
-
-GitLab Runners execute your CI jobs. You can run them on the same server (for small projects) or scale them via Kubernetes.
-
-### 2.1: Installing GitLab Runner
+Create the PVCs manually or via the Helm chart values. Here is a production-safe snippet for the GitLab Helm install using an external Postgres and Redis instance (do not run stateful apps inside ephemeral K8s namespaces).
 
 ```bash
-curl -L https://packages.gitlab.com/runner/runner/script/install.sh | sudo bash
+# Install official GitLab Helm chart with values override for storage
+helm repo add gitlab https://packages.gitlab.com/charts
+helm repo update
+
+helm install gitlab gitlab/gitlab \
+  --namespace gitlab \
+  --create-namespace \
+  --set global.hosts.domain="gitlab.internal" \
+  --set global.https.enabled=true \
+  --set global.https.tlsSecretName="gitlab-tls-secret" \
+  --set persistence.size=50Gi \
+  --set persistence.storageClass="nfs-storage-class" \
+  --set postgresql.auth.postgresPassword="supersecret123" \
+  --set redis.password="redispass123" \
+  --wait
 ```
 
-> ✅ Alternatively, use `apt install gitlab-runner` on Ubuntu.
+**Note on SSL:**
+GitLab will not function without valid TLS certificates. If you are using an internal domain, generate a cert with your CA (e.g., Vault, HashiCorp PKI) or use Let's Encrypt if your ingress controller supports ACME challenges. Do not rely on self-signed certs for production traffic; browsers and CI jobs will fail validation checks.
 
-### 2.2: Registering Runner
+## GitLab Runner Integration
+
+The GitLab instance is useless without runners executing the jobs. The official recommendation is to use the Kubernetes executor, but it requires specific configuration to avoid mounting host binaries.
+
+**Deployment Strategy:**
+I recommend deploying runners as DaemonSets or Deployments in a dedicated namespace (`gitlab-runner`). Using the `kubernetes` executor avoids the overhead of Docker-in-Docker (DID) and sidesteps kernel capability issues.
 
 ```bash
-sudo gitlab-runner register \
-  --url "https://gitlab.yourdomain.com" \
-  --registration-token "REGISTRATION_TOKEN" \
-  --executor "docker" \
-  --description "Production Runner" \
-  --tag-list "production,ci"
+helm repo add gitlab https://packages.gitlab.com/charts
+helm install runner gitlab/gitlab-runner \
+  --namespace gitlab-runner \
+  --set runner.executors.kubernetes.enabled=true \
+  --set runner.executors.kubernetes.namespace="default" \
+  --set runner.executors.kubernetes.tokenSecretName="gitlab-runner-token" \
+  --set runner.executors.kubernetes.dind.enabled=false \
+  --wait
 ```
 
-> 🔐 **Security Tip**: Use a secure, unique token. Never commit or expose this token in your repo.
+**Token Management:**
+You must generate a registration token within GitLab UI. Do not hardcode this in the Helm values; manage it via a Kubernetes Secret and mount it as an environment variable or use the `--token` flag during runner registration.
 
-### 2.3: Configuring Runner with Docker
-
-Edit `/etc/gitlab-runner/config.toml`:
-
-```toml
-[[runners]]
-  name = "Production Runner"
-  url = "https://gitlab.yourdomain.com"
-  token = "YOUR_TOKEN"
-  executor = "docker"
-  [runners.docker]
-    image = "alpine:latest"
-    privileged = true
-    shm_size = "1gb"
-  [runners.cache]
-    paths = ["node_modules", ".cache"]
+```bash
+# Example of creating a secret for the runner token
+kubectl create secret generic gitlab-runner-token \
+  --from-literal=registration-token="glpat-xxxxxxxx" \
+  -n gitlab-runner
 ```
 
-> 🚀 **Pro Tip**: Use `docker-compose.yml` for runner containers for easier scaling and isolation.
+**Critical Failure Mode:**
+The Kubernetes executor is sensitive to `--privileged` containers. If your cluster enforces Pod Security Standards (PSS) like `Restricted`, the default runner config might be denied. You must adjust the `podSecurityContext` in your runner deployment or use a specific admission controller policy that allows CI runners.
 
----
+## CI/CD Pipeline Configuration
 
-## Part 3: Writing Your First CI/CD Pipeline
-
-In your project’s `.gitlab-ci.yml`, define jobs. Here’s a sample for a Node.js project:
+Here is a minimal `.gitlab-ci.yml` file that demonstrates how to interact with the cluster. Avoid mounting secrets directly into the job context; use GitLab's built-in variables masked by `CI_JOB_TOKEN`.
 
 ```yaml
-# .gitlab-ci.yml
 stages:
   - build
   - test
   - deploy
 
-build:
-  stage: build
-  script:
-    - npm install
-    - npm run build
-  artifacts:
-    paths:
-      - dist/
-  cache:
-    paths:
-      - node_modules/
-
-test:
-  stage: test
-  script:
-    - npm test
-  dependencies:
-    - build
-
-deploy:
-  stage: deploy
-  script:
-    - echo "Deploying to production..."
-    - scp -o StrictHostKeyChecking=no dist/* user@server:/var/www/app
-  environment: production
-  only:
-    - main
-```
-
-> 🎯 **Key Concepts**:
-> - `stages`: Define workflow phases.
-> - `script`: Commands to run.
-> - `artifacts`: Files to persist between jobs.
-> - `dependencies`: Define job dependencies.
-> - `only`: Run only on specific branches.
-
----
-
-## Part 4: Production Hardening & Security
-
-### 4.1: Securing Secrets
-
-Avoid committing secrets. Use GitLab’s **Variable Groups** or **CI/CD Variables**:
-
-```yaml
 variables:
-  API_KEY: $API_KEY
-  DB_URL: $DB_URL
+  GIT_STRATEGY: clone
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+
+build_job:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:24.0-dind
+  script:
+    - docker login -u $CI_USER_ID -p $CI_JOB_TOKEN registry.gitlab.com
+    - docker build -t gitlab-internal/my-app:$CI_COMMIT_SHA .
+    - docker push gitlab-internal/my-app:$CI_COMMIT_SHA
+
+test_job:
+  stage: test
+  image: alpine:latest
+  script:
+    - apk add --no-cache curl make
+    - npm install
+    - npm run test
+
+deploy_job:
+  stage: deploy
+  when: manual
+  environment: production
+  image: bitnami/kubectl:latest
+  script:
+    - kubectl apply -f k8s-deployment.yaml
+    - kubectl rollout restart deployment/my-app
 ```
 
-Set these in Project Settings → CI/CD → Variables.
+**Critique of this config:**
+Using `docker:latest` with `dind` in the build stage is heavy. In a self-hosted environment, you should push images to an internal registry (MinIO or AWS ECR) before deploying. This reduces image layer caching issues and network latency during CI runs.
 
-> 🔐 **Best Practice**: Use **Protected Variables** for sensitive data.
+## Failure Modes and Debugging
 
-### 4.2: Role-Based Access Control
+### 1. "Pipeline Stuck" on Image Pull
+If your CI job hangs at `docker pull`, check the registry credentials. The `CI_JOB_TOKEN` is not always accepted by private registries without specific scopes.
+*   **Fix:** Ensure your GitLab instance has a service account or token configured for the internal registry. If using AWS ECR, you need to assume an IAM role and pass the ARN via environment variables.
 
-In GitLab, restrict pipeline access via **Protected Branches** and **Protected Tags**. Only allow specific users to trigger `deploy` jobs.
+### 2. Database Connection Refused
+If GitLab pods show `CrashLoopBackOff` immediately after startup:
+*   **Symptom:** Logs show `psql: could not connect to server`.
+*   **Cause:** NetworkPolicies blocking traffic between the GitLab pod and the external Postgres/Redis instances.
+*   **Fix:** Inspect your CNI (Calico/Cilium) policies. Ensure the namespace selector allows egress from `gitlab` pods to the database service IPs.
 
-### 4.3: Network Security
+### 3. Runner Token Expiration
+Runners have a limited lifespan if not configured correctly. If using the Kubernetes executor, ensure the runner pod is scheduled on nodes that are not cordoned for maintenance.
+*   **Symptom:** CI jobs fail with "Job token expired".
+*   **Fix:** Rotate the registration token in GitLab UI and update the runner secret.
 
-Disable public access to runner containers:
+### 4. Disk Space Exhaustion
+GitLab stores uploads, logs, and backups on disk. If you do not configure a retention policy for `gitlab-rails` or `gitlab-shell`, disk usage will grow indefinitely.
+*   **Fix:** Configure `gitlab-shell` to use the `gitlab-shell` cron job to clean up old artifacts. Set up a monitoring alert (Prometheus + Alertmanager) on the `/var/opt/gitlab` mount point.
 
-```toml
-[[runners]]
-  url = "https://gitlab.yourdomain.com"
-  token = "TOKEN"
-  executor = "docker"
-  [runners.docker]
-    privileged = false
-    network_mode = "host"
-```
+## Honest Tradeoffs and Maintenance Reality
 
-> 🛡️ **Use Docker Security Context** for non-privileged runners.
+**1. Operational Overhead vs. Cost Savings**
+You save money on GitLab.com licensing, but you pay for compute resources (CPU/RAM). A typical production GitLab instance requires at least 8 vCPUs and 32GB RAM minimum, plus separate nodes for the database (Postgres) and cache (Redis). The total cost often exceeds a single managed SaaS tier once you factor in storage egress fees and backup costs.
 
----
+**2. Backup Strategy**
+GitLab does not handle its own backups reliably without external tools. You must configure `gitlab-shell` to use the `gitlab-shell` cron job for artifact cleanup, but you need an external solution for database snapshots (e.g., pg_dump + S3). Relying on the built-in backup feature is insufficient for disaster recovery scenarios involving data corruption.
 
-## Part 5: Scaling with Kubernetes
+**3. Security Surface Area**
+Self-hosting means you are responsible for patching the application and dependencies. GitLab updates frequently (monthly releases). You must automate upgrades or face security vulnerabilities in your CI runners. Ignoring minor versions exposes you to CVEs like Log4j-style issues within the Rails stack.
 
-For large-scale deployments, run GitLab Runners as Kubernetes Jobs or Deployments.
+**4. Network Latency**
+If your CI jobs pull images from a public registry, they will fail due to network policies or rate limits. You need an internal registry (MinIO or Harbor) and a mirror of Docker Hub/GitLab Registry. This adds complexity to your image pipeline but is mandatory for corporate environments without direct internet access.
 
-### 5.1: Helm Chart for GitLab Runner
+**5. Monitoring**
+GitLab provides basic metrics via Prometheus, but you need to scrape the `gitlab` container directly. Set up Grafana dashboards to track `gitlab_rails_queue` and `gitlab_ci_builds`. If queue depth exceeds 100, your CI runners are under-provisioned or network-bound.
 
-```bash
-helm repo add gitlab https://charts.gitlab.com
-helm repo update
-helm install gitlab-runner gitlab/gitlab-runner --namespace gitlab --set runner.registry.enabled=true
-```
-
-> 📦 **Pro Tip**: Use `gitlab-runner` Helm chart with `runner.image` configured to your preferred base image.
-
-### 5.2: Scaling Runners
-
-Use `kubectl scale deploy/gitlab-runner --replicas=5` to scale runners dynamically.
-
-### 5.3: Persistent Volumes
-
-Store runner state and cache using PVCs:
-
-```yaml
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: runner-cache
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 10Gi
-```
-
-> 💡 **Cache Efficiency**: Use `cache` in `.gitlab-ci.yml` to persist dependencies across jobs.
-
----
-
-## Part 6: Monitoring & Logging
-
-### 6.1: GitLab CI/CD Logs
-
-Access logs via GitLab UI → Pipelines → Job Log. For production, integrate with **ELK Stack** or **Prometheus + Grafana**.
-
-### 6.2: Alerts & Notifications
-
-Configure email/SMS notifications via GitLab:
-
-```yaml
-notify:
-  - email: alert@yourdomain.com
-  - slack: #ci-alerts
-```
-
-> 📢 **Pro Tip**: Use Slack integration for real-time pipeline status updates.
-
----
-
-## Part 7: Best Practices & Optimization
-
-### 7.1: Parallelize Jobs
-
-Use `parallel` for speed:
-
-```yaml
-build:
-  parallel:
-    matrix:
-      - OS: [linux, windows]
-      - ARCH: [x86_64, arm64]
-```
-
-### 7.2: Use Docker Layers
-
-```yaml
-image: node:18-alpine
-before_script:
-  - apk add --no-cache git
-  - npm install
-```
-
-### 7.3: Reduce Pipeline Time
-
-Use `cache` and `artifacts` wisely. Avoid unnecessary steps.
-
-### 7.4: Retention Policies
-
-Set pipeline retention in Project Settings → CI/CD → Pipeline Settings.
-
----
-
-## Part 8: Troubleshooting Common Issues
-
-### 8.1: Runner Not Registering?
-
-Check logs: `sudo journalctl -u gitlab-runner`
-
-### 8.2: Docker Pull Errors?
-
-Use `image: alpine:latest` or `image: node:18-alpine`
-
-### 8.3: Permission Denied on SCP?
-
-Ensure SSH keys are configured in the runner’s `~/.ssh`
-
-### 8.4: Slow Builds?
-
-Use `cache` to store dependencies. Use `artifacts` to persist build outputs.
-
----
-
-## Conclusion: From Zero to Production
-
-You’ve now built a **fully self-hosted GitLab CI/CD pipeline** with production-grade configurations, security, and scalability. Whether you’re managing a small team or enterprise infrastructure, this setup gives you:
-
-- Full control and compliance
-- Scalability via Kubernetes
-- Security via secrets and RBAC
-- Performance via caching and parallelization
-
-> ✅ **Next Steps**:
-> - Integrate with Jenkins or ArgoCD for hybrid workflows
-> - Use GitLab Pages for hosting static sites
-> - Enable GitLab Runner metrics via Prometheus
-
-Self-hosting GitLab is not just a technical decision — it’s a **strategic move** toward autonomy, compliance, and long-term maintainability. Start small, scale smart, and never stop optimizing.
-
----
-
-## Author’s Note
-
-This guide is a culmination of years of real-world deployment experience. I’ve tested each step on Ubuntu 22.04, Kubernetes 1.26+, and Node.js 20+ projects. If you’re building this in production, **always test thoroughly** — and document your configs.
-
-ℹ️ Need help? Join the GitLab Community Slack or Discord — or reach out to me directly.
-
----
-
-> 🧑‍💻 **Author**: Yash — DevOps Engineer | Self-hosting advocate | Open-source contributor  
-> 📍 Based in Toronto | Loves Kubernetes, GitOps, and CI/CD automation  
-> 👉 Follow for more deep-dive DevOps guides and production architectures.
-
----
+**Final Reality Check:**
+Self-hosting GitLab is not about saving money; it's about data sovereignty and compliance. If you choose this path, allocate budget for a dedicated DBA or engineer to manage the Postgres instance. Do not try to run the database on the same node as the application if you can avoid it. The separation of concerns reduces blast radius during upgrades.
