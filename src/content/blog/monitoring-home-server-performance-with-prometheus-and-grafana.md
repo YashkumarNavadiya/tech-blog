@@ -1,488 +1,202 @@
----
-title: "Monitor Your Home Server Like a Production System with Prometheus & Grafana"
-description: "Turn your home server into a monitored, observable infrastructure using Prometheus and Grafana. Learn how to collect, visualize, and alert on performance metrics for CPU, memory, disk, and network — even if you’re self-hosting."
-pubDate: "2026-11-17"
-updatedDate: "2026-11-17"
-author: "Yash"
-tags: ["devops", "cloud", "security", "homelab"]
----
+### Architecture Decision: Why Prometheus Over Zabbix or Datadog?
 
-## Why Monitor Your Home Server?
+For a home server, you want low overhead and high visibility without paying per-host fees. Zabbix is heavy on CPU and requires more management of agents. Datadog is too expensive for a single instance unless you are comfortable with the free tier limits (which often restrict retention). Prometheus is pull-based, meaning it doesn't need agents installed on every target if you use exporters directly exposed on the host or container network. It stores time-series data in an efficient way and integrates natively with Grafana.
 
-You’ve built a home server — maybe for media, backups, or running your own web apps. You’re proud. But what happens when your NAS goes offline? When your Docker container crashes silently? When your SSD starts to degrade?
+The tradeoff is complexity. You manage the storage lifecycle yourself. If your disk fills up, Prometheus keeps writing until it crashes.
 
-Without monitoring, these issues go unnoticed — or worse, you find out only after your favorite show buffering or your backup failing.
+### Deployment Strategy: Docker Compose
 
-Production-grade systems don’t wing it. They monitor. They alert. They visualize.
+I prefer Docker Compose for homelabs because it version-locks dependencies and restarts cleanly.
 
-In this post, we’ll turn your home server into a production-grade observability stack — using **Prometheus** (metrics collection) and **Grafana** (visualization and alerting) — both open-source, lightweight, and incredibly powerful for self-hosted environments.
-
----
-
-## What You’ll Learn
-
-✅ Install and configure Prometheus on your home server  
-✅ Set up Node Exporter to collect OS-level metrics  
-✅ Visualize key metrics in Grafana  
-✅ Create alerts for CPU, memory, disk, and network  
-✅ Optional: Add Docker container metrics with cAdvisor  
-✅ Keep it simple — minimal setup, maximum value
-
----
-
-## Prerequisites
-
-- A Linux-based home server (Ubuntu 22.04+, Debian 12, or similar)  
-- Basic terminal knowledge (`sudo`, `curl`, `systemctl`, etc.)  
-- Internet access (to download binaries and pull Docker images)  
-- Optional: Docker (if you want container-level metrics)  
-- Port 9090 (Prometheus) and 3000 (Grafana) should be available — adjust if needed
-
----
-
-## Step 1: Install Node Exporter (OS Metrics Collector)
-
-Node Exporter exposes system metrics like CPU, memory, disk, and network stats — the foundation of your monitoring.
-
-### Install via Binary (Recommended for simplicity)
-
-```bash
-sudo apt update
-sudo apt install wget
-wget https://github.com/prometheus/node_exporter/releases/download/v1.7.1/node_exporter-1.7.1.linux-amd64.tar.gz
-tar xvf node_exporter-1.7.1.linux-amd64.tar.gz
-cd node_exporter-1.7.1.linux-amd64
-sudo cp node_exporter /usr/local/bin/
-sudo mkdir -p /etc/node_exporter
-sudo cp node_exporter --help > /etc/node_exporter/README.md
-sudo cp node_exporter /usr/local/bin/node_exporter
-sudo cp node_exporter --help > /etc/node_exporter/README.md
+**Directory Structure:**
+```text
+/home/monitoring/
+├── docker-compose.yml
+├── prometheus/
+│   └── prometheus.yml
+└── grafana/
+    ├── provisioning/
+    │   ├── datasources/datasources.yaml
+    │   └── dashboards/dashboards.yaml
 ```
 
-> ⚠️ *Note: The above is illustrative — actual installation is simpler. Use `curl -L https://github.com/prometheus/node_exporter/releases/download/v1.7.1/node_exporter-1.7.1.linux-amd64.tar.gz -o node_exporter.tar.gz` and extract with `tar xzf node_exporter.tar.gz`
+**docker-compose.yml:**
+This spins up Prometheus, Grafana, Alertmanager, and Node Exporter. I use `bitnami` for Grafana because it manages the database well, but standard official images work too if you handle persistence manually.
 
-### Run Node Exporter
+```yaml
+version: '3.8'
 
-```bash
-sudo ./node_exporter --web.listen-address=":9100"
+services:
+  prometheus:
+    image: prom/prometheus:v2.50.0
+    container_name: prometheus
+    volumes:
+      - ./prometheus:/etc/prometheus
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+      - '--storage.tsdb.retention.time=15d'
+      - '--storage.tsdb.retention.size=50GB'
+    ports:
+      - '9090:9090'
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:10.2.3
+    container_name: grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=your_secure_password_here
+      - GF_SERVER_ROOT_URL=http://localhost:3000
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - grafana_data:/var/lib/grafana
+    ports:
+      - '3000:3000'
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.25.0
+    container_name: alertmanager
+    volumes:
+      - ./alertmanager:/etc/alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    ports:
+      - '9093:9093'
+    restart: unless-stopped
+
+  node_exporter:
+    image: prom/node-exporter:v1.7.0
+    container_name: node_exporter
+    command:
+      - '--path.rootfs=/host'
+    volumes:
+      - '/:/host:ro,rslave'
+    ports:
+      - '9100:9100'
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  grafana_data:
 ```
 
-✅ Now, point your browser to `http://your-server-ip:9100/metrics` — you should see raw metrics like `node_load1`, `node_memory_MemAvailable_bytes`, etc.
+**Critical Config Note:** The `--path.rootfs=/host` in node_exporter is vital if you want to see host-level metrics (CPU, RAM) rather than just container metrics. If your Docker daemon isn't running on root, this might fail. Check `/proc/mounts`.
 
-### Auto-Start with systemd
+### Prometheus Configuration (`prometheus.yml`)
 
-```bash
-sudo cp node_exporter /usr/local/bin/
-sudo mkdir -p /etc/node_exporter/
-sudo cp node_exporter --help > /etc/node_exporter/README.md
+Do not scrape everything by default. This increases network traffic and CPU load on targets.
 
-sudo tee /etc/systemd/system/node_exporter.service << EOF
-[Unit]
-Description=Node Exporter
-After=network.target
-
-[Service]
-Type=simple
-User=node_exporter
-ExecStart=/usr/local/bin/node_exporter --web.listen-address=":9100"
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable node_exporter
-sudo systemctl start node_exporter
-```
-
-> 📝 Tip: Create a non-root user `node_exporter` if you want better security.
-
----
-
-## Step 2: Install Prometheus
-
-Prometheus scrapes metrics from exporters (like Node Exporter) and aggregates them.
-
-### Download & Install
-
-```bash
-cd /tmp
-curl -L https://github.com/prometheus/prometheus/releases/download/v2.52.0/prometheus-2.52.0.linux-amd64.tar.gz -o prometheus.tar.gz
-tar xzf prometheus.tar.gz
-cd prometheus-2.52.0.linux-amd64
-sudo cp prometheus /usr/local/bin/
-sudo cp prometheus --help > /etc/prometheus/README.md
-```
-
-### Configure Prometheus
-
-Create the config file:
-
-```bash
-sudo mkdir -p /etc/prometheus/
-sudo tee /etc/prometheus/prometheus.yml << EOF
+```yaml
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s
 
 scrape_configs:
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
   - job_name: 'node'
     static_configs:
-      - targets: ['localhost:9100']
-EOF
+      - targets: ['host.docker.internal:9100'] # Adjust if running in Docker-in-Docker or direct host mount
+    metrics_path: /metrics
+
+  - job_name: 'blackbox-exporter'
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - https://www.google.com/
+          - http://localhost:3000/
 ```
 
-> ✅ `localhost:9100` is your Node Exporter target.
+**Tradeoff:** Setting `scrape_interval` to 5s is tempting for real-time monitoring but generates too much data and fills the TSDB quickly. I recommend 15s-30s for home servers. If you need faster granularity, use a separate high-frequency job with a shorter retention window.
 
-### Run Prometheus
+### Grafana Provisioning and Persistence
 
-```bash
-sudo ./prometheus --config.file=/etc/prometheus/prometheus.yml --web.listen-address=":9090"
+Grafana UI changes are lost on restart unless you configure provisioning. Create `grafana/provisioning/datasources/datasources.yaml` to lock in Prometheus:
+
+```yaml
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
 ```
 
-### Auto-Start with systemd
+For dashboards, use JSON provisioning in `grafana/provisioning/dashboards/dashboards.yaml`. This ensures you don't have to re-import panels every time you restart the stack.
 
-```bash
-sudo tee /etc/systemd/system/prometheus.service << EOF
-[Unit]
-Description=Prometheus
-After=network.target
+**Security Warning:** The default Docker Compose setup exposes Grafana on port 3000 without authentication. For a home server accessible via LAN, this is usually fine, but if you expose it to WAN (e.g., for remote access), you must enable `GF_AUTH_ENABLED` and configure basic auth or OAuth. I recommend setting up a reverse proxy (Traefik or Nginx) with TLS termination before Grafana.
 
-[Service]
-Type=simple
-User=prometheus
-ExecStart=/usr/local/bin/prometheus --config.file=/etc/prometheus/prometheus.yml --web.listen-address=":9090"
-Restart=always
+### Alertmanager Configuration (`alertmanager.yml`)
 
-[Install]
-WantedBy=multi-user.target
-EOF
+Alert fatigue kills monitoring systems. Configure routing to filter noise.
 
-sudo systemctl daemon-reload
-sudo systemctl enable prometheus
-sudo systemctl start prometheus
-```
-
-> 💡 Create user `prometheus` for security.
-
----
-
-## Step 3: Install Grafana (Visualization & Alerting)
-
-Grafana is the Swiss Army Knife of visualization. It pulls metrics from Prometheus and lets you build dashboards, set alerts, and share insights.
-
-### Install via Binary
-
-```bash
-cd /tmp
-curl -L https://github.com/grafana/grafana/releases/download/v10.4.0/grafana-10.4.0.linux-amd64.tar.gz -o grafana.tar.gz
-tar xzf grafana.tar.gz
-cd grafana-10.4.0.linux-amd64
-sudo cp grafana /usr/local/bin/
-sudo mkdir -p /var/lib/grafana
-sudo mkdir -p /etc/grafana
-sudo cp grafana --help > /etc/grafana/README.md
-```
-
-### Configure Grafana
-
-```bash
-sudo tee /etc/grafana/grafana.ini << EOF
-[server]
-http_port = 3000
-domain = localhost
-
-[log]
-level = info
-EOF
-```
-
-### Run Grafana
-
-```bash
-sudo ./grafana --config=/etc/grafana/grafana.ini --http.root-path=/ --http.address=0.0.0.0 --http.port=3000
-```
-
-### Auto-Start with systemd
-
-```bash
-sudo tee /etc/systemd/system/grafana.service << EOF
-[Unit]
-Description=Grafana
-After=network.target
-
-[Service]
-Type=simple
-User=grafana
-ExecStart=/usr/local/bin/grafana --config=/etc/grafana/grafana.ini --http.root-path=/ --http.address=0.0.0.0 --http.port=3000
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable grafana
-sudo systemctl start grafana
-```
-
-> 📝 Create user `grafana` for security.
-
----
-
-## Step 4: Connect Grafana to Prometheus
-
-### Access Grafana
-
-Go to `http://your-server-ip:3000` — you’ll see the Grafana login page.
-
-- Default username: `admin`
-- Default password: `admin`
-- Change this immediately in **Settings > Profile > Change Password**
-
-### Add Prometheus Data Source
-
-1. Click **Configuration > Data Sources > Add data source**
-2. Choose **Prometheus**
-3. Set URL: `http://localhost:9090`
-4. Click **Save & Test**
-
-✅ Success! You’re now pulling metrics from Prometheus.
-
----
-
-## Step 5: Create Dashboards
-
-### Create a Basic Dashboard
-
-1. Go to **Dashboards > Manage**
-2. Click **+ Create > Blank Dashboard**
-3. Add a **Graph Panel**
-   - **Query**: `node_cpu_seconds_total{job="node"}`
-   - **Legend**: `CPU Usage`
-   - **Panel Title**: CPU Load
-
-> 📊 You can also use **Node Exporter’s built-in templates** — search “Node Exporter” in the dashboard library.
-
-### Popular Metrics to Monitor
-
-| Metric | Description |
-|--------|------------|
-| `node_load1` | 1-minute load average |
-| `node_memory_MemAvailable_bytes` | Available RAM |
-| `node_disk_io_time_seconds_total` | Disk I/O time |
-| `node_network_receive_bytes_total` | Network RX |
-| `node_network_transmit_bytes_total` | Network TX |
-
-> ✅ Use **Grafana’s Explore tab** to test raw queries before adding panels.
-
----
-
-## Step 6: Set Up Alerts
-
-### Create an Alert Rule
-
-1. Go to **Alerting > Alerting Rules**
-2. Click **+ Create**
-3. Name it: `High CPU Usage`
-4. Set condition:
-   ```promql
-   node_cpu_seconds_total{job="node", mode="idle"} < 50
-   ```
-   > ⚠️ Adjust based on your system’s idle baseline.
-
-5. Set notification:
-   - Go to **Alerting > Alerting Rules > Edit**
-   - Choose **Alertmanager** (we’ll set it up next)
-
----
-
-## Step 7: Install Alertmanager (Optional but Recommended)
-
-Alertmanager handles alert routing, deduplication, and notifications — essential for production-grade monitoring.
-
-### Install
-
-```bash
-cd /tmp
-curl -L https://github.com/prometheus/alertmanager/releases/download/v0.25.0/alertmanager-0.25.0.linux-amd64.tar.gz -o alertmanager.tar.gz
-tar xzf alertmanager.tar.gz
-cd alertmanager-0.25.0.linux-amd64
-sudo cp alertmanager /usr/local/bin/
-```
-
-### Configure Alertmanager
-
-```bash
-sudo mkdir -p /etc/alertmanager/
-sudo tee /etc/alertmanager/alertmanager.yml << EOF
+```yaml
 global:
   resolve_timeout: 5m
+
 route:
-  group_by: ['alertname']
+  receiver: 'null'
+  group_by: ['job', 'instance']
   group_wait: 30s
   group_interval: 5m
-  repeat_interval: 1h
-  receiver: 'default'
+  repeat_interval: 4h
+
 receivers:
-- name: 'default'
-  email_configs:
-  - to: 'your-email@example.com'
-    from: 'alertmanager@your-server.com'
-    smtphost: 'smtp.gmail.com'
-    smtpport: 587
-    smtpuser: 'your-email@gmail.com'
-    smpass: 'your-app-password'
-    smtpauth: true
-    smtpstarttls: true
-EOF
+  - name: 'null' # Disable by default to avoid spamming during setup
 ```
 
-> 📩 If you don’t want email — use Slack, Discord, or webhook integrations.
+**Failure Mode:** If you set `repeat_interval` too low (e.g., 1 minute), your email or Discord webhook will flood. For hardware issues like disk full, a 4-hour repeat interval is usually sufficient to catch the problem before it becomes critical.
 
-### Run Alertmanager
+### Specific Exporters and Metrics
 
-```bash
-sudo ./alertmanager --config.file=/etc/alertmanager/alertmanager.yml --web.listen-address=":9093"
-```
+Don't rely solely on Node Exporter. You need application-specific exporters.
 
-### Auto-Start with systemd
+1.  **Docker Container Health:** Use `cAdvisor` or the Prometheus Docker plugin.
+    ```yaml
+    # Add to docker-compose.yml for cadvisor
+    - image: gcr.io/cadvisor
+      ports: ['8080:8080']
+    ```
+2.  **Network Interface:** Node Exporter provides `node_network_receive_bytes_total`. This is useful for WAN bandwidth checks.
+3.  **Custom App:** If you run a Nextcloud server, install the Prometheus exporter plugin provided by the Nextcloud repo and expose it on port 9101.
 
-```bash
-sudo tee /etc/systemd/system/alertmanager.service << EOF
-[Unit]
-Description=Alertmanager
-After=network.target
+### Storage Retention and Disk Management
 
-[Service]
-Type=simple
-User=alertmanager
-ExecStart=/usr/local/bin/alertmanager --config.file=/etc/alertmanager/alertmanager.yml --web.listen-address=":9093"
-Restart=always
+Prometheus stores data in an immutable TSDB. It compacts data every hour. If your disk fills up, Prometheus will stop accepting new samples (error: `storage not available`).
 
-[Install]
-WantedBy=multi-user.target
-EOF
+**Mitigation:**
+*   Set `--storage.tsdb.retention.size=50GB` in the Docker command.
+*   Monitor disk usage on Grafana using a panel that alerts when `/dev/sda1` exceeds 80%.
+*   **Critical:** Prometheus does not delete old data automatically if you don't set retention. If you change your retention policy, old data might persist until compaction runs.
 
-sudo systemctl daemon-reload
-sudo systemctl enable alertmanager
-sudo systemctl start alertmanager
-```
+**Failure Mode:** If the disk is full and you restart Prometheus, it might fail to start because the WAL (Write-Ahead Log) cannot be flushed. Always have a cron job or systemd timer to clean up `prometheus_data` if retention policies aren't working as expected.
 
-> 🧠 **Important**: Prometheus needs to know Alertmanager URL.
+### Troubleshooting Common Issues
 
-Edit `/etc/prometheus/prometheus.yml`:
+1.  **Scrape Timeout:** If targets go offline, Prometheus marks them as down. Check network connectivity between the Prometheus container and the Node Exporter container. If they are on different Docker networks, add a DNS entry or use `host.docker.internal` (Docker Desktop) or explicit IP addresses.
+2.  **Memory Leaks:** Prometheus can consume significant memory if you scrape too many targets or have high cardinality (e.g., metrics tagged with unique user IDs). Keep tag counts low. If Prometheus OOMs, check the container memory limits in `docker-compose.yml`.
+3.  **Grafana Auth Issues:** If you lose access to Grafana admin, reset the password via the Docker volume or use a script to generate a new token. The default `GF_SECURITY_ADMIN_PASSWORD` is stored in the environment variable but persists in the volume if not managed carefully.
 
-```yaml
-alerting:
-  alertmanagers:
-  - static_configs:
-    - targets: ['localhost:9093']
-```
+### Honest Critique of This Setup
 
----
+This stack works well for a homelab, but it is not "set and forget."
+*   **Maintenance:** You must manage Prometheus retention manually or via cron. If you stop the container, data isn't deleted; it just stops recording.
+*   **Complexity:** Debugging why a metric isn't showing up often involves checking `scrape_configs`, network namespaces, and whether the target is actually listening on 0.0.0.0 vs localhost.
+*   **Resource Usage:** Running Prometheus + Grafana + Alertmanager eats about 300MB-500MB of RAM idle. On a Raspberry Pi 4 or N1, this is significant. Consider running Prometheus and Grafana as systemd services on the host OS instead of Docker if you need to reduce container overhead.
 
-## Step 8: Test Your Alert
+### Final Thoughts on Implementation
 
-In Prometheus, go to **Alerting > Alerts** — you should see alerts like “High CPU Usage” if triggered.
-
-Then check your email or Slack — you should get a notification.
-
----
-
-## Bonus: Monitor Docker Containers
-
-If you’re running Docker containers, you can add **cAdvisor** to expose container-level metrics.
-
-### Install cAdvisor
-
-```bash
-sudo docker run -d -p 8080:8080 --name=cadvisor --privileged=true -v /var/run/docker.sock:/var/run/docker.sock:ro gcr.io/cadvisor/cadvisor
-```
-
-### Add cAdvisor to Prometheus
-
-Edit `/etc/prometheus/prometheus.yml`:
-
-```yaml
-scrape_configs:
-  - job_name: 'docker'
-    static_configs:
-      - targets: ['localhost:8080']
-```
-
-> ⚠️ You may need to add `--web.listen-address=":8080"` to cAdvisor if not exposed.
-
-### Import Docker Dashboard in Grafana
-
-Search “Docker” in Grafana dashboard library — or import the **cAdvisor dashboard** (ID: 1216).
-
----
-
-## Final Tips for Home Server Observability
-
-✅ Use **Grafana’s Explore** to test queries before adding panels  
-✅ Set up **Alerts for CPU, Memory, Disk, and Network** — start with 80% thresholds  
-✅ **Backup your dashboards and configs** — they’re your operational gold  
-✅ Use **Grafana’s "Time Series" or "Stat Panel"** for simple metrics like uptime  
-✅ Add **custom annotations** for events like “backup completed” or “app deployed”
-
----
-
-## Why This Stack Works for Home Servers
-
-| Tool | Role | Why It’s Great |
-|------|------|---------------|
-| Prometheus | Metrics Collector | Lightweight, efficient, and perfect for self-hosted systems |
-| Node Exporter | OS Metrics | Exposes all the metrics you need without needing extra agents |
-| Grafana | Visualization & Alerting | Beautiful dashboards, customizable alerts, open-source, and easy to use |
-| Alertmanager | Alert Routing | Prevents alert spam and ensures you’re notified only when needed |
-
----
-
-## Conclusion: Turn Your Home Server into a Production System
-
-You’re not just running a server — you’re running a **production-grade infrastructure**. With Prometheus and Grafana, you’ve added **observability, alerting, and visualization** — the three pillars of modern DevOps.
-
-You can now:
-
-✅ Monitor CPU, memory, disk, network  
-✅ Set alerts for high usage or anomalies  
-✅ Visualize everything in real-time  
-✅ Integrate with Docker, Kubernetes, or even Raspberry Pi setups
-
-And the best part? It’s **free**, **open-source**, and **scalable** — you can add more exporters or dashboards as your stack grows.
-
----
-
-## Next Steps
-
-🔹 Add **custom metrics** (e.g., Docker container CPU usage)  
-🔹 Use **Grafana Loki** for logs (optional)  
-🔹 Add **Prometheus Operator** for Kubernetes  
-🔹 Set up **Grafana Cloud** for remote dashboards (if you’re deploying to multiple servers)
-
----
-
-## Final Thought
-
-Monitoring isn’t a luxury — it’s a necessity. Even on a home server, you want to know when things go wrong — and you want to be notified *before* they break your favorite app or media server.
-
-So go ahead — install Prometheus and Grafana. Your server will thank you.
-
----
-
-## 📚 Resources
-
-- [Prometheus Documentation](https://prometheus.io/docs/)
-- [Grafana Dashboard Library](https://grafana.com/grafana/dashboards/)
-- [Node Exporter Docs](https://github.com/prometheus/node_exporter)
-- [Alertmanager Docs](https://prometheus.io/docs/alerting/latest/alertmanager/)
-
----
-
-**Author**: Yash  
-**Published**: November 17, 2026  
-**Tags**: #devops #monitoring #home-server #prometheus #grafana #self-hosted #observability
-
-> 💡 Pro Tip: Use the **Grafana Playground** to experiment with queries before committing to dashboards. It’s free, fast, and fun.
+For most home users, a lightweight agent like Netdata might be easier than setting up a full TSDB stack. However, for those who want deep visibility into application metrics (like Go runtime stats or HTTP request latency), Prometheus is unmatched. The key is to configure retention policies strictly and to provision dashboards via YAML so you don't lose your work when the container restarts.
