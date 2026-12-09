@@ -1,451 +1,146 @@
----
-title: "Build a Production-Grade Raspberry Pi Wireless Access Point with OpenWrt"
-description: "Turn your Raspberry Pi into a hardened, enterprise-ready wireless access point using OpenWrt — complete with firewall, VLANs, and DHCP automation."
-pubDate: "2026-11-19"
-updatedDate: "2026-11-19"
-author: "Yash"
-tags: ["devops", "cloud", "security", "homelab"]
----
+### Hardware Reality Check
 
-## Why Build a Raspberry Pi Wireless Access Point?
+Before flashing an image, verify your hardware compatibility. The Raspberry Pi 3 Model B and later have functional onboard WiFi (BCM43455A1). However, OpenWrt support for this chip is inconsistent across releases. For production use, a USB WiFi adapter with `kmod-brcmfmac` or `rtl88x2bu` drivers is often more stable than the Pi 4/5 onboard chip on older kernels.
 
-In today’s distributed and edge-computing world, having a lightweight, customizable, and secure wireless access point (AP) is invaluable — especially for home labs, small offices, or IoT deployments. While commercial APs are reliable, they often lack flexibility and transparency.
+If using a Pi 4 or 5, ensure you have a high-quality power supply (3A+). The onboard WiFi controller draws significant current; undervoltage resets the radio and drops clients immediately. Do not rely on a generic USB-C charger from an e-commerce site unless it is rated for Raspberry Pi Power Delivery specs.
 
-A Raspberry Pi running OpenWrt transforms into a **production-grade wireless access point** — allowing you to:
+### Image Selection and Flashing
 
-- Customize firmware, firewall rules, and network topology.
-- Support VLANs, QoS, and traffic shaping.
-- Deploy enterprise-grade security (WPA3, static IPs, captive portals).
-- Integrate with cloud monitoring or scripting tools.
-- Avoid vendor lock-in.
+Do not use the official Raspberry Pi OS image. Use `openwrt-armv7-emulated` or `openwrt-arm64-generic` depending on your Pi model (Pi 3/Zero = armv7, Pi 4/5 = arm64). Download the `.img.gz` from the OpenWrt downloads page.
 
-This guide walks you through building a hardened OpenWrt-based Pi AP — from flashing to securing to automating — with real-world production considerations.
+1.  **Flash**: Use `balenaEtcher` or `Raspberry Pi Imager`.
+2.  **Boot**: Connect via HDMI and USB keyboard/mouse for initial setup, OR connect via serial console if you plan to headless deploy. Serial is mandatory for production.
 
----
+### First Boot Configuration
 
-## Prerequisites
+Upon first boot, the default OpenWrt image often sets up a router mode (WAN + LAN). For an Access Point only, we need to disable WAN functionality and bridge the Ethernet port to the WiFi interface.
 
-Before diving in, ensure you have:
+Log in via SSH:
+```bash
+ssh root@<your-pi-ip>
+```
+(If you haven't set a password, it defaults to `root` with no password on many images, or use your custom setup).
 
-- A Raspberry Pi 3 or 4 (4GB+ recommended for stability).
-- A microSD card (16GB+).
-- A USB mouse + keyboard + HDMI monitor (optional — for initial setup).
-- A wireless USB adapter (if your Pi lacks onboard Wi-Fi — not needed for Pi 4).
-- A router or modem to tether your Pi (for initial setup — Pi doesn’t have Ethernet by default unless you're using Pi 4+ with Ethernet port).
-- A power adapter (5V/3A minimum).
+### Network Architecture
 
-> **Note**: We assume you’re comfortable with terminal commands, SSH, and basic Linux administration.
+We will configure the Pi as a transparent bridge. The Ethernet port (`eth0`) becomes the LAN interface for client devices. The WiFi radio creates the wireless network. We do not need NAT if this is strictly an AP extending an existing subnet. If you want isolation, keep the default firewall zones but ensure the WAN zone is unused or blocked.
 
----
+Edit `/etc/config/network` to define `lan` and `wan`. For a pure AP, we often merge these into one logical interface or use `bridge` commands. However, OpenWrt's UCI system handles this cleanly.
 
-## Step 1: Flash OpenWrt to Your SD Card
-
-### Download OpenWrt Image
-
-Go to the official [OpenWrt website](https://openwrt.org/).
-
-1. Navigate to **Supported Targets → Raspberry Pi 4 (or 3)**.
-2. Download the **“OpenWrt SNAPSHOT for Raspberry Pi 4 (64-bit)”** — the latest build.
-   > *Why 64-bit?* Pi 4 supports it natively. 32-bit is slower and less stable.
-3. Alternatively, use `openwrt-23.05.1-raspi4` if you want a stable version.
-
-### Flash the Image
-
-Use `dd` (Linux/macOS) or `balenaEtcher` (GUI):
+To set up the WiFi radio as an Access Point:
 
 ```bash
-# Linux/macOS
-sudo dd if=OpenWrt-SNAPSHOT-raspi4-64-23.05.1-squashfs-sysupgrade.img of=/dev/sdX bs=4M
-
-# Replace /dev/sdX with your actual device (e.g., /dev/sdb)
-# Use 'lsblk' to find correct device before flashing
+uci show wireless
 ```
 
-> ⚠️ **Critical**: Always verify your device with `lsblk` — accidentally writing to the wrong drive can erase your OS!
+This will show existing interfaces. We need to create a new `wifi-iface` section in `/etc/config/wireless`.
 
-### Boot and Initial Setup
-
-Insert the SD card, power on the Pi, and connect via SSH or HDMI:
+Execute the following commands to configure the AP mode, SSID, and security:
 
 ```bash
-ssh root@192.168.1.1
-# Default password: openwrt
-```
-
-> **Note**: OpenWrt ships with a static IP `192.168.1.1` — but you may need to adjust it depending on your network.
-
----
-
-## Step 2: Configure Your Pi as a Wireless Access Point
-
-### 2.1 Enable Wireless Interface
-
-First, check device names:
-
-```bash
-cat /proc/cpuinfo
-ip link show
-```
-
-On Pi 4, you’ll typically see:
-
-```
-wlan0   # your Wi-Fi adapter
-eth0    # if using Ethernet (optional)
-```
-
-### 2.2 Configure WiFi Interfaces
-
-Edit the wireless configuration using `uci`:
-
-```bash
-uci set wireless.radio0.disabled=0
-uci set wireless.radio0.channel=6
-uci set wireless.radio0.htmode=HT40
-uci set wireless.radio0.bandwidth=20
+# Create the WiFi interface configuration
+uci add wireless wifi-iface
+uci set wireless.@wifi-iface[0].device=radio0
+uci set wireless.@wifi-iface[0].mode=ap
+uci set wireless.@wifi-iface[0].ssid="MyAP"
+uci set wireless.@wifi-iface[0].encryption=psk2
+uci set wireless.@wifi-iface[0].key='YourSecurePassword123!'
+uci set wireless.@wifi-iface[0].network='lan'
 uci commit wireless
-```
 
-> **HT40/HT80**: For 5GHz, use HT80 for max throughput. Use HT40 for 2.4GHz to avoid channel congestion.
-
-### 2.3 Set Up the Access Point
-
-#### Configure WiFi Interface as AP
-
-Edit `/etc/config/wireless`:
-
-```bash
-uci set wireless.radio0.mode=ap
-uci set wireless.radio0.ssid="MyPiAP"
-uci set wireless.radio0.encryption="psk2"
-uci set wireless.radio0.key="your-strong-ap-password-here"
+# If you have a second radio (e.g., Pi 4/5 with dual-band), configure it similarly:
+uci add wireless wifi-iface
+uci set wireless.@wifi-iface[1].device=radio1
+uci set wireless.@wifi-iface[1].mode=ap
+uci set wireless.@wifi-iface[1].ssid="MyAP"
+uci set wireless.@wifi-iface[1].encryption=psk2
+uci set wireless.@wifi-iface[1].key='YourSecurePassword123!'
 uci commit wireless
+
+# Ensure the LAN interface is correctly bridged to eth0
+uci show network
 ```
 
-> **Important**: Replace `your-strong-ap-password-here` with a strong password (16+ chars, preferably ASCII only).
-
-#### Configure WiFi Interface as Client (Optional for Dual-Role)
-
-If you want your Pi to connect to another router for internet access (not always necessary — AP can route via Ethernet or hotspot):
-
+If `eth0` is missing from the network config, add it:
 ```bash
-uci set wireless.radio0.mode=sta
-uci set wireless.radio0.ssid="YourRouterSSID"
-uci set wireless.radio0.encryption="psk2"
-uci set wireless.radio0.key="your-router-password"
-uci commit wireless
-```
-
----
-
-## Step 3: Configure Networking for the AP
-
-### 3.1 Set Static IP for the AP
-
-Edit `/etc/config/network`:
-
-```bash
-uci set network.wan.proto=static
-uci set network.wan.ipaddr=192.168.1.2
-uci set network.wan.netmask=255.255.255.0
-uci set network.wan.gateway=192.168.1.1
-uci set network.wan.dns=8.8.8.8
+uci delete network.lan
+uci add network lan
+uci set network.lan.proto=static
+uci set network.lan.ipaddr='<your-lan-ip>'
+uci set network.lan.netmask='255.255.255.0'
 uci commit network
 ```
 
-> **Why 192.168.1.2?** So your AP doesn’t conflict with 192.168.1.1 (default router).
+### DHCP and DNS
 
-### 3.2 Enable DHCP Server
+OpenWrt uses `dnsmasq` for DHCP and DNS. Ensure it is listening on the LAN interface.
 
 Edit `/etc/config/dhcp`:
-
 ```bash
-uci set dhcp.@dnsmasq[0].interface=wlan0
-uci set dhcp.@dnsmasq[0].dhcp_option=1
-uci set dhcp.@dnsmasq[0].domain=local
-uci set dhcp.@dnsmasq[0].domain=lan
+uci show dhcp
+```
+
+Ensure the `dhcp` section has:
+*   `start` (e.g., 100)
+*   `limit` (e.g., 500)
+*   `domain` (your domain name)
+
+Set up DNS forwarding if you want to resolve local hosts or use a custom resolver:
+```bash
+uci set dhcp.@dnsmasq[0].servers='<192.168.1.1,8.8.8.8>'
 uci commit dhcp
+/etc/init.d/dnsmasq restart
 ```
 
-> **Tip**: This allows DHCP clients to get IPs from 192.168.1.100–192.168.1.199.
+### Firewall Configuration
 
-### 3.3 Enable Firewall for AP
+The default OpenWrt firewall (`iptables`) separates `lan` and `wan`. For a pure AP, you likely want to allow all traffic on the LAN zone but block WAN access if no internet is needed.
 
-Edit `/etc/config/firewall`:
-
+Check `/etc/config/firewall`:
 ```bash
-uci set firewall.@zone[0].name=wan
-uci set firewall.@zone[0].network=wan
-uci set firewall.@zone[0].input=REJECT
-uci set firewall.@zone[0].output=ACCEPT
-uci set firewall.@zone[0].forward=REJECT
-
-uci set firewall.@zone[1].name=lan
-uci set firewall.@zone[1].network=lan
-uci set firewall.@zone[1].input=ACCEPT
-uci set firewall.@zone[1].output=ACCEPT
-uci set firewall.@zone[1].forward=ACCEPT
-
-uci set firewall.@rule[0].name='Allow WAN to LAN'
-uci set firewall.@rule[0].target=ACCEPT
-uci set firewall.@rule[0].src=wan
-uci set firewall.@rule[0].dest=lan
-uci set firewall.@rule[0].proto=any
-uci commit firewall
+uci show firewall
 ```
 
-> **Security Tip**: Only allow traffic necessary — such as SSH and HTTP — and block all else.
+If using NAT for internet access from clients:
+1.  Ensure `zone` `lan` has `input` and `output` set to `ACCEPT`.
+2.  Ensure `zone` `wan` is configured correctly if you are routing traffic through the Pi (which we are avoiding).
+3.  If using a router upstream, disable NAT on the Pi by setting `nat` in `/etc/config/firewall` to `0` for the LAN zone.
 
----
+### Failure Modes and Debugging
 
-## Step 4: Harden Your Access Point for Production
+**1. WiFi Interface Not Detected**
+If `iw dev` shows no interfaces after boot:
+*   **Onboard WiFi (Pi 4/5):** The BCM43455A1 sometimes fails to load on older kernels. Check `/var/log/messages`. If you see "firmware failed", flash a newer OpenWrt release or use the `kmod-brcmfmac` module.
+*   **USB Adapter:** Ensure the adapter is in USB 2.0 mode (black plastic connector) rather than USB 3.0 (blue), as some drivers perform poorly on USB 3.0 power rails. Check `/sys/class/usbfs/` to confirm device enumeration.
 
-### 4.1 Disable SSH Root Login (Optional)
+**2. High CPU Usage and Packet Loss**
+OpenWrt's `kmod-ath10k` or `kmod-brcmfmac` offload is critical for performance. If you see high CPU usage on the Pi:
+*   Check if hardware acceleration is disabled in `/etc/config/wireless`.
+*   Ensure `hostapd` is configured to use the correct driver (`nl80211`).
+*   **Critical:** If using a Pi 4 or 5, disable unused USB ports in `/boot/config.txt` if they are causing power draw instability. Add `dtoverlay=disable-bt` if not needed, and `dtoverlay=dwc2` for specific USB quirks.
 
-Edit `/etc/ssh/sshd_config`:
+**3. DHCP Leases Not Renewing**
+If clients lose connectivity after reboot:
+*   Verify `/etc/config/dhcp` has `option domain_name_servers`.
+*   Check `dnsmasq` logs at `/var/log/messages` for "DHCPv4 lease denied".
+*   Ensure the Pi's IP address (`eth0`) is static and does not conflict with the upstream router.
 
+**4. Firmware Updates**
+Do not use `opkg update` to upgrade the kernel blindly. It can break WiFi drivers. Instead, flash new images from the downloads page or use `luci-app-firmware-updater` to manage firmware updates safely.
+
+### Optimization Notes
+
+*   **Disable Logging:** For production APs, reduce log verbosity to save I/O. Edit `/etc/config/syslog` and set `facility` to `local0..7` for specific services only.
+*   **WPA3 vs WPA2:** If you need WPA3, ensure your OpenWrt version supports it (`kmod-crypto-wpa`). Many older Pi WiFi chips do not support WPA3 Enterprise. Stick to WPA2-PSK for maximum compatibility.
+*   **Client Isolation:** If you want to isolate IoT devices from laptops, set `option isolation 1` in the `wifi-iface` section of `/etc/config/wireless`. This prevents clients from seeing each other.
+
+### Final Verification
+
+Reboot the device and verify connectivity:
 ```bash
-PermitRootLogin no
-PasswordAuthentication yes
+ip link show
+iw dev wlan0 scan
+cat /proc/net/route
 ```
 
-> **Recommendation**: Use SSH key authentication for production.
-
-### 4.2 Set Up a Non-Root User
-
-Create a user:
-
-```bash
-adduser piuser
-passwd piuser
-```
-
-Then configure SSH to allow `piuser`:
-
-```bash
-# Edit /etc/ssh/sshd_config
-AllowUsers piuser
-```
-
----
-
-## Step 5: Use VLANs for Network Segmentation (Advanced)
-
-If you want to isolate traffic, set up VLANs:
-
-```bash
-# Create VLAN interface
-uci set network.@switch[0].name=switch
-uci set network.@switch[0].vlan=1
-uci set network.@switch[0].vlanid=100
-
-# Create VLAN interface
-uci set network.@switch[0].name=vlan100
-uci set network.@switch[0].vlanid=100
-uci set network.@switch[0].bridge=br0
-uci set network.@switch[0].type=bridge
-uci commit network
-
-# Enable VLAN on wireless interface
-uci set wireless.radio0.vlan=100
-uci commit wireless
-```
-
-> **Use Case**: Isolate IoT devices or guest networks from internal traffic.
-
----
-
-## Step 6: Automate Setup with Scripts
-
-Create a startup script:
-
-```bash
-# /usr/local/bin/piap-setup.sh
-
-#!/bin/sh
-# Enable wireless AP
-uci set wireless.radio0.mode=ap
-uci set wireless.radio0.ssid="MyPiAP"
-uci set wireless.radio0.encryption="psk2"
-uci set wireless.radio0.key="your-strong-ap-password-here"
-uci commit wireless
-
-# Set static IP
-uci set network.wan.proto=static
-uci set network.wan.ipaddr=192.168.1.2
-uci set network.wan.netmask=255.255.255.0
-uci set network.wan.gateway=192.168.1.1
-uci set network.wan.dns=8.8.8.8
-uci commit network
-
-# Enable firewall
-uci set firewall.@zone[0].name=wan
-uci set firewall.@zone[0].network=wan
-uci set firewall.@zone[0].input=REJECT
-uci set firewall.@zone[0].output=ACCEPT
-uci set firewall.@zone[0].forward=REJECT
-uci set firewall.@zone[1].name=lan
-uci set firewall.@zone[1].network=lan
-uci set firewall.@zone[1].input=ACCEPT
-uci set firewall.@zone[1].output=ACCEPT
-uci set firewall.@zone[1].forward=ACCEPT
-uci commit firewall
-
-# Enable DHCP
-uci set dhcp.@dnsmasq[0].interface=wlan0
-uci set dhcp.@dnsmasq[0].dhcp_option=1
-uci set dhcp.@dnsmasq[0].domain=local
-uci commit dhcp
-
-# Reboot
-reboot
-```
-
-Make executable:
-
-```bash
-chmod +x /usr/local/bin/piap-setup.sh
-```
-
-Run on boot:
-
-```bash
-ln -s /usr/local/bin/piap-setup.sh /etc/rc.local
-```
-
----
-
-## Step 7: Monitoring and Logging
-
-Enable logging:
-
-```bash
-# Edit /etc/config/system
-uci set system.@system[0].loglevel=5
-uci set system.@system[0].log_size=1024
-uci commit system
-```
-
-Enable log rotation:
-
-```bash
-# Edit /etc/crontab
-0 * * * * logger -t piap-logrotate -p user.info "Log rotated"
-```
-
----
-
-## Step 8: Optional: Set Up a Captive Portal
-
-Install `captiveportal`:
-
-```bash
-opkg update
-opkg install captiveportal
-```
-
-Configure:
-
-```bash
-uci set captiveportal.@portal[0].enabled=1
-uci set captiveportal.@portal[0].ssid="MyPiAP"
-uci set captiveportal.@portal[0].password="your-captive-password"
-uci set captiveportal.@portal[0].login_page="http://login.local"
-uci commit captiveportal
-```
-
-This allows users to authenticate before accessing the network — ideal for guest access.
-
----
-
-## Step 9: Production Deployment Checklist
-
-✅ Flash OpenWrt correctly  
-✅ Configure AP SSID, password, and encryption  
-✅ Set static IP for the AP (avoid conflicts)  
-✅ Enable DHCP for clients  
-✅ Harden firewall (block all non-essential traffic)  
-✅ Disable root SSH (use non-root user)  
-✅ Set up VLANs (if needed)  
-✅ Automate setup with script  
-✅ Enable logging and monitoring  
-✅ Test with multiple devices  
-✅ Backup config with `uci export > config.backup`
-
----
-
-## Conclusion
-
-You now have a **production-ready Raspberry Pi wireless access point** running OpenWrt — capable of handling enterprise-grade requirements: VLANs, VLAN isolation, captive portals, hardened firewall, and automation.
-
-This setup is ideal for:
-
-- Home labs and micro-data centers
-- IoT network segregation
-- Guest Wi-Fi with captive portal
-- Learning and experimentation
-
-> **Pro Tip**: Use OpenWrt’s built-in `sysupgrade` for seamless updates — no need to reflash every time.
-
----
-
-## Bonus: Useful Commands for Maintenance
-
-```bash
-# Check wireless status
-iwconfig
-
-# Check network interfaces
-ip addr show
-
-# Check firewall rules
-iptables -L
-
-# View logs
-journalctl -u ssh
-cat /var/log/messages
-
-# Export config
-uci export > config.backup
-
-# Backup to SD card
-dd if=/dev/sdX of=backup.img
-```
-
----
-
-## Final Thoughts
-
-Building your own wireless access point isn’t just a fun project — it’s a **strategic decision** for control, security, and scalability. OpenWrt on Raspberry Pi gives you that control — and with the right configuration, your AP can outperform many commercial devices.
-
-Keep your AP updated, log its activity, and never underestimate the power of a simple Linux box with a Wi-Fi dongle.
-
----
-
-## Author
-
-**Yash** — DevOps Engineer, Open Source Advocate, and Raspberry Pi Enthusiast. Specializes in edge computing, embedded systems, and network infrastructure.
-
----
-
-## Related Reading
-
-- [OpenWrt Wiki: Wireless Access Point](https://openwrt.org/docs/guide-user-guide-wireless-access-point)
-- [Raspberry Pi as a Router](https://www.raspberrypi.org/documentation/configuration/wireless/)
-- [How to Harden OpenWrt for Production](https://openwrt.org/docs/development/security)
-
----
-
-## Resources
-
-- [OpenWrt Downloads](https://openwrt.org/releases)
-- [Raspberry Pi Foundation](https://www.raspberrypi.org/)
-- [Pi-hole (optional for ad-blocking)](https://pi-hole.net/)
-
----
-
-## Let’s Build Better Networks, Together 🚀
-
-Got questions? Drop them in the comments — or reach out on [Twitter](https://twitter.com/yash_devops). Let’s make every Pi a production-grade node.
-
----
+If you are deploying multiple APs, ensure they have unique MAC addresses or use `macaddr` settings in `/etc/config/wireless` if cloning images. This is a common oversight when setting up clusters.
