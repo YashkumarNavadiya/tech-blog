@@ -1,455 +1,189 @@
----
-title: "Monitor Your Home Lab Like a Pro: Grafana & Prometheus for Real-Time Performance Insights"
-description: "Turn your home lab into a production-grade monitoring system using Grafana and Prometheus. Learn how to track CPU, memory, disk, and network metrics — and set up alerts for when things go sideways."
-pubDate: "2026-11-15"
-updatedDate: "2026-11-15"
-author: "Yash"
-tags: ["devops", "cloud", "security", "homelab"]
----
+# The Stack: Why Prometheus and Grafana?
 
-## Why Monitor Your Home Lab?
+For a home lab, you don't need Thanos or Cortex for long-term storage unless you have specific compliance needs. You want low overhead and local control. The standard trio is Prometheus (storage/query), Node Exporter (hardware metrics), and Grafana (visualization).
 
-You've spent weeks (or months) building your home lab — maybe it’s a Raspberry Pi cluster, a Proxmox VM farm, or even a bare-metal server running Docker and Kubernetes. You’ve got your tools, your configs, your custom scripts… but what happens when your lab starts to slow down? Or worse — when something breaks silently?
+I run this on Docker Compose. Here is the baseline `docker-compose.yml`. It assumes a single host with Docker installed.
 
-Without proper monitoring, your home lab becomes a black box. You’ll lose visibility into performance, availability, and health — and eventually, you’ll end up troubleshooting blind.
+```yaml
+version: '3'
+services:
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    volumes:
+      - ./prometheus:/etc/prometheus
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    ports:
+      - "9090:9090"
+    networks:
+      - prometheus-net
 
-That’s where **Grafana** and **Prometheus** come in.
+  grafana:
+    image: grafana/grafana:10.1.6
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - grafana_data:/var/lib/grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=your_secure_password_here
+      - GF_SERVER_ROOT_URL=http://localhost:3000
+    ports:
+      - "3000:3000"
+    networks:
+      - prometheus-net
 
-Together, they form one of the most powerful, open-source, and production-grade monitoring stacks available — and they’re *perfect* for home labs.
+  node_exporter:
+    image: prom/node-exporter:v1.6.1
+    command:
+      - '--path.rootfs=/host'
+    volumes:
+      - /:/host:ro,rslave
+    ports:
+      - "9100:9100"
+    networks:
+      - prometheus-net
 
-In this guide, you’ll learn how to:
-
-- Install and configure Prometheus to scrape metrics from your systems.
-- Visualize those metrics with Grafana dashboards.
-- Set up alerts for CPU, memory, disk, and network usage.
-- Extend monitoring to containers, VMs, and services.
-
-By the end, you’ll have a real-time, self-service monitoring station that feels like you’re managing a cloud infrastructure — even if you’re running it from your garage.
-
----
-
-## Architecture Overview: Prometheus + Grafana
-
-### Prometheus: The Collector
-
-Prometheus is a time-series database and monitoring system built for infrastructure monitoring. It scrapes metrics from targets (like servers, containers, or services) at regular intervals, stores them, and exposes them via a query API.
-
-### Grafana: The Dashboard Engine
-
-Grafana is a visualization tool that pulls metrics from Prometheus (or other data sources) and presents them in intuitive dashboards, graphs, and alerts. It’s the Swiss Army knife of operational visibility.
-
-Together, Prometheus + Grafana = **The Home Lab Monitoring Stack**
-
----
-
-## Prerequisites
-
-Before we begin, ensure:
-
-- A Linux server (Ubuntu 22.04+ recommended) to run Prometheus and Grafana.
-- Network access from your home lab nodes to the monitoring server.
-- Basic familiarity with Linux CLI, Docker, or systemd.
-
-> 💡 *Tip: You can run everything in Docker if you prefer, but for production-grade stability, we’ll install Prometheus and Grafana natively.*
-
----
-
-## Step 1: Install Prometheus
-
-### Download and Extract
-
-```bash
-cd /tmp
-wget https://github.com/prometheus/prometheus/releases/download/v2.55.0/prometheus-2.55.0.linux-amd64.tar.gz
-tar -xzf prometheus-2.55.0.linux-amd64.tar.gz
-cd prometheus-2.55.0.linux-amd64
+volumes:
+  prometheus_data:
+  grafana_data:
 ```
 
-### Configure Prometheus
+**Network Setup:** I use a dedicated network (`prometheus-net`) so you can isolate the scrape targets from public access later. Do not expose port 9100 (Node Exporter) to `0.0.0.0` without restriction. In my home lab, I bind Node Exporter to the host's internal interface and only allow Grafana to reach it via localhost or a trusted subnet.
 
-Copy the default config:
+## Configuration: The PromQL and Scrape Configs
 
-```bash
-cp prometheus.yml.example prometheus.yml
-```
+Prometheus scrapes by default using static targets defined in `prometheus.yml`. For a home lab where you might add more services later, I prefer dynamic discovery via DNS or labels, but for now, keep it simple.
 
-Edit `prometheus.yml`:
+Edit `/etc/prometheus/prometheus.yml`:
 
 ```yaml
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
+  external_labels:
+    monitor: 'home-lab'
 
 scrape_configs:
   - job_name: 'prometheus'
     static_configs:
       - targets: ['localhost:9090']
 
-  - job_name: 'nodes'
+  - job_name: 'node'
     static_configs:
-      - targets: ['192.168.1.10', '192.168.1.11'] # ← Update with your lab IPs
+      - targets: ['node_exporter:9100']
 ```
 
-> 💡 *Replace `192.168.1.10`, `192.168.1.11` with IPs of your lab nodes (servers, VMs, containers).*
+**Critique:** I used `localhost` targets here. If you run this on a VM or ESXi host, the Prometheus container needs to know how to reach the host metrics. In Docker, the network bridge often resolves `host.docker.internal` differently depending on your OS (macOS vs Linux). On Linux, use `/var/run/docker.sock` if you want to scrape containers directly from the host side, but for hardware metrics, ensure Node Exporter is running on the same network segment as Prometheus.
 
-### Start Prometheus
+## Grafana Provisioning: Don't Use the UI
 
-```bash
-./prometheus --config.file=prometheus.yml --web.listen-address=:9090
-```
+The UI is great for quick checks, but it makes your setup non-reproducible. If you reinstall Docker Compose, your dashboards vanish. I configure Grafana via provisioning files in the `./grafana/provisioning` volume.
 
-Check status at: `http://localhost:9090`
-
----
-
-## Step 2: Install Grafana
-
-### Download and Extract
-
-```bash
-cd /tmp
-wget https://github.com/grafana/grafana/releases/download/v10.4.0/grafana-10.4.0-linux-amd64.tar.gz
-tar -xzf grafana-10.4.0-linux-amd64.tar.gz
-cd grafana-10.4.0-linux-amd64
-```
-
-### Configure Grafana
-
-Copy the default config:
-
-```bash
-cp conf/grafana.ini.example conf/grafana.ini
-```
-
-Edit `conf/grafana.ini`:
-
-```ini
-[server]
-http_port = 3000
-
-[database]
-type = postgres
-host = localhost
-user = grafana
-password = yourpassword
-name = grafana
-```
-
-> 💡 *Set a strong password — Grafana stores secrets in config by default.*
-
-### Start Grafana
-
-```bash
-./bin/grafana-server --config.conf
-```
-
-Access Grafana at: `http://localhost:3000`
-
-> ✅ First time login: Username = `admin`, Password = `admin` (change this!)
-
----
-
-## Step 3: Add Prometheus as a Data Source
-
-1. Log in to Grafana → **Configuration** → **Data Sources** → **Add Data Source**
-2. Select **Prometheus**
-3. Set URL to: `http://localhost:9090`
-4. Click **Save & Test**
-
-> 💡 *Ensure Prometheus is reachable from Grafana. If you're running them on different hosts, update the URL accordingly.*
-
----
-
-## Step 4: Create Dashboards
-
-### Default Node Exporter Dashboard (CPU, Memory, Disk, Network)
-
-1. In Grafana, navigate to **Dashboards** → **Import**
-2. Import ID: `1860` (Node Exporter Dashboard) from [Grafana Cloud](https://grafana.com/grafana/dashboards/1860)
-
-> 💡 *This dashboard pulls metrics from `node_exporter` installed on your lab nodes.*
-
-### Install Node Exporter on Your Lab Nodes
-
-Node Exporter is a Prometheus exporter that exposes system metrics.
-
-#### On each node:
-
-```bash
-curl -L https://github.com/prometheus/node_exporter/releases/download/v1.44.0/node_exporter-1.44.0.linux-amd64.tar.gz | tar -xzf -
-cd node_exporter-1.44.0.linux-amd64
-./node_exporter --web.listen-address=:9100
-```
-
-> 💡 *Set up systemd service for persistence.*
-
-#### Configure Prometheus to scrape Node Exporter
-
-Edit `prometheus.yml`:
+Create `grafana/provisioning/datasources/prometheus.yml`:
 
 ```yaml
-scrape_configs:
-  - job_name: 'nodes'
-    static_configs:
-      - targets: ['192.168.1.10:9100', '192.168.1.11:9100']
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
 ```
 
-Restart Prometheus:
+Create a directory structure for dashboards. I store them in `./grafana/provisioning/dashboards/`. You can use the JSON format or import via the UI once and then export to JSON. For reproducibility, edit the JSON files directly.
 
-```bash
-./prometheus --config.file=prometheus.yml --web.listen-address=:9090
+**Example Dashboard Panel (CPU Usage):**
+Don't just graph `node_cpu_seconds_total`. That's raw counter data. Use rate calculations.
+
+```promql
+rate(node_cpu_seconds_total{mode!="idle", mode!="iowait"}[5m]) * 100
 ```
 
----
+If you see high CPU but the panel is flat, check your scrape interval. If Prometheus takes longer than 15s to scrape (due to network latency or slow targets), the `rate()` function will return incorrect values because it assumes a uniform distribution of samples over time.
 
-## Step 5: Set Up Alerts
+## Alerting: Avoiding Noise
 
-### Create Alert Rules
-
-Create a file: `/etc/prometheus/alert.rules.yml`
-
-```yaml
-groups:
-  - name: node_alerts
-    rules:
-      - alert: HighCPUUsage
-        expr: node_cpu_seconds_total{job="nodes"} > 80
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "High CPU usage on {{ $labels.instance }}"
-          description: "CPU usage has exceeded 80% for 5 minutes."
-
-      - alert: LowMemory
-        expr: node_memory_MemAvailable_bytes{job="nodes"} < 100Mi
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Low memory on {{ $labels.instance }}"
-          description: "Available memory below 100Mi for 5 minutes."
-```
-
-### Load Alert Rules
+Setting up alerts in a home lab is tricky. You don't want to get woken up at 3 AM for every minor blip unless it's critical.
 
 In `prometheus.yml`:
-
-```yaml
-rule_files:
-  - "/etc/prometheus/alert.rules.yml"
-```
-
-Restart Prometheus.
-
----
-
-## Step 6: Configure Alert Notifications (email, Slack, etc.)
-
-### Install Alertmanager
-
-Download and install Alertmanager (Prometheus’s alert manager):
-
-```bash
-cd /tmp
-wget https://github.com/prometheus/alertmanager/releases/download/v0.25.0/alertmanager-0.25.0.linux-amd64.tar.gz
-tar -xzf alertmanager-0.25.0.linux-amd64.tar.gz
-cd alertmanager-0.25.0.linux-amd64
-```
-
-Edit `alertmanager.yml`:
-
-```yaml
-global:
-  resolve_timeout: 5m
-
-route:
-  group_by: ['alertname']
-  group_wait: 30s
-  group_interval: 5m
-  repeat_interval: 1h
-  receiver: 'email'
-
-receivers:
-  - name: 'email'
-    email_configs:
-      - to: 'your@email.com'
-        from: 'alertmanager@yourhome.lab'
-        smtphost: 'smtp.gmail.com:587'
-        smtpuser: 'your@gmail.com'
-        smtppassword: 'your-app-password'
-        smtpauth: 'login'
-        smtpfrom: 'alertmanager@yourhome.lab'
-```
-
-> 💡 *For Gmail, enable 2FA and generate an app password.*
-
-Start Alertmanager:
-
-```bash
-./alertmanager --config.file=alertmanager.yml
-```
-
-Update `prometheus.yml` to include Alertmanager:
 
 ```yaml
 alerting:
   alertmanagers:
     - static_configs:
-        - targets: ['localhost:9093']
+        - targets: [] # Leave empty for now, or point to a local Alertmanager if needed
 ```
 
-Restart Prometheus.
+I recommend writing alerts to a file first, then hooking them into a Telegram bot or Discord webhook. Here is a critical disk space alert:
 
----
+```yaml
+groups:
+  - name: disk_alerts
+    rules:
+      - alert: DiskSpaceLow
+        expr: (node_filesystem_avail_bytes{fstype!=""} / node_filesystem_size_bytes{fstype!=""}) * 100 < 15
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk usage on {{ $labels.instance }} is above 85%."
+```
 
-## Step 7: Create Grafana Alert Rules
+**Failure Mode:** Prometheus alerts are stateful. If the target goes down, the alert fires immediately. If you don't configure `for: 5m`, you will get a flood of notifications every time a service restarts. Always add a `for` clause to transient errors.
 
-1. In Grafana → **Alerting** → **Alert Rules**
-2. Add a new rule using Prometheus as a data source.
-3. Define condition (e.g., `node_cpu_seconds_total > 80`).
-4. Set **Alertmanager** as the receiver.
-5. Save.
+## Security and Exposure
 
-> 💡 *You can also trigger alerts via Slack or Telegram by configuring `receivers` in Alertmanager.*
+Even in a home lab, security isn't optional. Prometheus exposes metrics on port 9090. Grafana is on 3000. Node Exporter is on 9100.
 
----
-
-## Step 8: Advanced Monitoring (Optional)
-
-### Monitor Docker Containers
-
-Install `node_exporter` + `docker-exporter` on your Docker host.
+**Critical Check:** Ensure your firewall (UFW, iptables, or router) does not expose port 9090 to the WAN. If you are running this on a VM behind NAT, ensure only localhost can reach Prometheus. I use `iptables` rules on my host:
 
 ```bash
-curl -L https://github.com/prometheus/node_exporter/releases/download/v1.44.0/node_exporter-1.44.0.linux-amd64.tar.gz | tar -xzf -
-cd node_exporter-1.44.0.linux-amd64
-./node_exporter --web.listen-address=:9100
+sudo iptables -A INPUT -p tcp --dport 9090 -s 127.0.0.1/32 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 3000 -s 127.0.0.1/32 -j ACCEPT
 ```
 
-Install `docker-exporter`:
+If you need to access Grafana from another device on your LAN, allow that subnet: `-s 192.168.1.0/24`.
 
-```bash
-git clone https://github.com/prometheus-community/docker-exporter.git
-cd docker-exporter
-make build
-./docker-exporter -listen-address :9300
-```
+## Failure Modes and Debugging
 
-Add to Prometheus:
+Here is where things usually break in a home lab environment.
 
+### 1. Scrape Timeout
+If Prometheus logs `scrape_timeout exceeded`, it means the target is unreachable. This happens often when Docker restarts or network flapping occurs. Check your `prometheus.yml` timeout settings (default is 10s). If you have slow targets, increase this to avoid false positives.
+
+### 2. Disk Space Filling
+Prometheus stores metrics in a TSDB. By default, retention might be 15 days (`retention: 15d`). If your disk fills up, Prometheus will start dropping samples silently. Check the `retention_size` or configure object storage (S3/GCS) if you need longer history.
+
+**Fix:** Add this to `prometheus.yml`:
 ```yaml
-scrape_configs:
-  - job_name: 'docker'
-    static_configs:
-      - targets: ['localhost:9300']
+storage:
+  tsdb:
+    out_of_order_time_window: 5m # Prevents issues with slightly out-of-order samples
+    retention: 15d
 ```
 
-Import Docker Dashboard (ID: `1226`) from Grafana Cloud.
+### 3. Memory Pressure
+Prometheus is memory hungry. If you run it on a Raspberry Pi or low-spec VM, the TSDB might thrash RAM. I monitor `prometheus_tsdb_head_samples_in_memory`. If this grows too high, consider downsampling (write to S3 every hour) or reducing scrape intervals.
 
-### Monitor Kubernetes (if you’re running K8s in your lab)
+### 4. Label Cardinality Explosion
+If you have a service with many unique labels (e.g., `pod_name` in Kubernetes), Prometheus memory usage will explode. For home labs, avoid scraping thousands of containers individually unless necessary. Use `node_exporter` for the host and aggregate container metrics via cgroup stats or a specific exporter like `cAdvisor`.
 
-Install `kube-state-metrics` and `node-exporter` in your cluster.
+## Reproducibility Checklist
 
-Configure Prometheus to scrape metrics from:
+Before committing to production (even if it's just your home lab), verify:
+1.  **Volumes:** Are all Docker volumes mounted correctly? If you delete `prometheus_data`, you lose history.
+2.  **Provisioning:** Have you committed the JSON files for dashboards and datasources?
+3.  **Network:** Can Prometheus reach Node Exporter? Run `curl http://localhost:9090/-/targets` to verify targets are UP.
+4.  **Logs:** Check `docker logs prometheus`. Look for errors like "unable to scrape target".
 
-```yaml
-- job_name: 'kubernetes-apiservers'
-  kubernetes_sd_configs:
-    - role: endpoints
-      namespaces:
-        names: [kube-system]
-```
+## Final Thoughts on Architecture
 
-Import Kubernetes Dashboard (ID: `1214`).
+I used to run everything in a single Docker Compose file. Now I split it into separate files (`prometheus.yml`, `grafana/provisioning/`). It makes version control easier. If you need to share your dashboard with a colleague, commit the JSON files to Git.
 
----
-
-## Bonus: Auto-Discovery with Service Discovery
-
-Instead of static IPs, use `kubernetes_sd`, `file_sd`, or `consul_sd` for automatic service discovery.
-
-Example with `kubernetes_sd`:
-
-```yaml
-- job_name: 'kubernetes-nodes'
-  kubernetes_sd_configs:
-    - role: endpoints
-  relabel_configs:
-    - source_labels: [__address__]
-      target_label: instance
-```
-
-> 💡 *This is great if you’re managing multiple VMs or containers dynamically.*
-
----
-
-## Best Practices for Home Lab Monitoring
-
-✅ **Use `node_exporter`** — it’s light, reliable, and exposes everything you need.
-
-✅ **Set up alerts for 90th percentile metrics** — not just averages.
-
-✅ **Use Grafana’s templating** — create reusable dashboard templates for VMs, containers, etc.
-
-✅ **Back up Prometheus data** — use `--storage.tsdb.retention.time` to control how long metrics are stored.
-
-✅ **Run Grafana with HTTPS** — enable TLS for secure access.
-
-✅ **Set up Grafana authentication** — use basic auth, LDAP, or SSO.
-
-✅ **Create custom dashboards** — for each VM, container, or service — with unique labels and metrics.
-
-✅ **Use Grafana Loki** (optional) — for logs.
-
----
-
-## Wrap-Up: Your Home Lab is Now Monitored
-
-You’ve just built a full-stack monitoring system that:
-
-- Visualizes real-time metrics (CPU, memory, disk, network).
-- Sends alerts when things go wrong.
-- Scales to containers, VMs, and Kubernetes.
-- Is easily extensible for custom metrics or services.
-
-You’re no longer guessing when your lab slows down or fails — you’re seeing it in real time, in a beautiful, interactive dashboard.
-
-### Next Steps:
-
-- Integrate with **Loki** for logs.
-- Add **Telegraf** for custom metrics.
-- Deploy **Prometheus Operator** if you’re running Kubernetes.
-- Create **custom dashboards** for your specific services (e.g., Nginx, MySQL, Redis).
-- Use **Grafana Cloud** to sync dashboards across multiple home labs.
-
----
-
-## Final Thoughts
-
-Monitoring is not optional — it’s **essential** for maintaining uptime, performance, and sanity in your home lab. Prometheus + Grafana are open-source, powerful, and production-ready — and they’re *perfect* for home labs.
-
-So don’t wait — start today. Your lab will thank you.
-
-> 🚀 *You’re not just managing a lab — you’re managing a small-scale production environment.*
-
----
-
-## Want More?
-
-Check out these resources:
-
-- [Prometheus Documentation](https://prometheus.io/docs/)
-- [Grafana Documentation](https://grafana.com/docs/)
-- [Node Exporter GitHub](https://github.com/prometheus/node_exporter)
-- [Grafana Cloud Dashboards](https://grafana.com/grafana/dashboards/)
-
----
-
-## Author
-
-**Yash** — DevOps enthusiast and home lab builder. Loves open source, monitoring, and building automation. Currently running a 3-node Proxmox cluster with Prometheus + Grafana + Loki.
-
-> Follow me for more home lab tips, automation scripts, and production-grade setups.
-
----
+Don't over-engineer. If you don't need high availability, stick to a single Prometheus instance. Don't try to implement Thanos or Cortex unless you have a specific requirement for querying data older than 15 days. The simplicity of native retention is worth the trade-off in complexity.
