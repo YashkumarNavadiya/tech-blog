@@ -1,3 +1,17 @@
+---
+title: Hardening Docker Containers For Self Hosted Applications
+description: The default Docker installation on a self-hosted server is too permissive
+  for anything beyond ephemeral development. By default, containers share the host
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- hardening
+- docker
+- containers
+- for
+slug: hardening-docker-containers-for-self-hosted-applications
+---
+
 The default Docker installation on a self-hosted server is too permissive for anything beyond ephemeral development. By default, containers share the host kernel namespace, run as root by default (unless configured otherwise), and have access to the entire filesystem. If you are running a production stack or sensitive data, you need to tighten the perimeter immediately.
 
 Here is how I harden my own infrastructure, along with the tradeoffs and failure modes you will encounter when applying these changes.

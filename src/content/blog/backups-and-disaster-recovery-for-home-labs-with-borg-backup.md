@@ -1,3 +1,17 @@
+---
+title: Backups And Disaster Recovery For Home Labs With Borg Backup
+description: Running a backup strategy on a home lab requires more than just running
+  `borg create`. You are balancing deduplication efficiency against CPU load, network
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- backups
+- and
+- disaster
+- recovery
+slug: backups-and-disaster-recovery-for-home-labs-with-borg-backup
+---
+
 ## Architecture and Topology
 
 Running a backup strategy on a home lab requires more than just running `borg create`. You are balancing deduplication efficiency against CPU load, network bandwidth, and storage capacity. Borg is chosen for its chunking algorithm (SHA-256 based) which provides excellent deduplication ratios, but it is not stateless. It relies heavily on the integrity of the underlying filesystem.

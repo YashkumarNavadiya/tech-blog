@@ -1,4 +1,17 @@
-# Nginx Reverse Proxy for Home Lab Services: Implementation Notes and Failure Modes
+---
+title: 'Nginx Reverse Proxy for Home Lab Services: Implementation Notes and Failure
+  Modes'
+description: This guide covers deploying a high-performance reverse proxy using Nginx
+  in a home lab environment. The goal is to consolidate services behind a single dom
+pubDate: '2026-12-08'
+author: Yash
+tags:
+- reverse
+- proxy
+- configuration
+- with
+slug: reverse-proxy-configuration-with-nginx-for-home-lab-services
+---
 
 This guide covers deploying a high-performance reverse proxy using Nginx in a home lab environment. The goal is to consolidate services behind a single domain while maintaining strict security headers and reliable SSL management. This setup assumes a Debian/Ubuntu base system, which is standard for most home lab infrastructure (Proxmox, ESXi with Proxmox VE, or bare metal).
 

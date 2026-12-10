@@ -1,4 +1,18 @@
-# Deploying Traefik Reverse Proxy for Home Lab Services: Implementation Notes and Tradeoffs
+---
+title: 'Deploying Traefik Reverse Proxy for Home Lab Services: Implementation Notes
+  and Tradeoffs'
+description: We evaluated Nginx Proxy Manager, Caddy, and Traefik for our home lab
+  edge. We chose Traefik v2.10 (LTS) primarily because of its dynamic configuration
+  via
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- deploying
+- traefik
+- reverse
+- proxy
+slug: deploying-traefik-reverse-proxy-for-home-lab-services
+---
 
 We evaluated Nginx Proxy Manager, Caddy, and Traefik for our home lab edge. We chose Traefik v2.10 (LTS) primarily because of its dynamic configuration via Docker labels. It eliminates the need to edit static config files when spinning up new services. The tradeoff is higher memory usage compared to Nginx and a steeper learning curve for middleware configuration.
 

@@ -1,4 +1,17 @@
-# The Stack: Why Prometheus and Grafana?
+---
+title: 'The Stack: Why Prometheus and Grafana?'
+description: For a home lab, you don't need Thanos or Cortex for long-term storage
+  unless you have specific compliance needs. You want low overhead and local control.
+  T
+pubDate: '2026-12-08'
+author: Yash
+tags:
+- monitoring
+- home
+- lab
+- performance
+slug: monitoring-home-lab-performance-with-grafana-and-prometheus
+---
 
 For a home lab, you don't need Thanos or Cortex for long-term storage unless you have specific compliance needs. You want low overhead and local control. The standard trio is Prometheus (storage/query), Node Exporter (hardware metrics), and Grafana (visualization).
 

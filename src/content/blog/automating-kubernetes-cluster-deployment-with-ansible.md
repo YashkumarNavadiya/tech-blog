@@ -1,4 +1,17 @@
-# Bootstrapping a K8s Cluster with Ansible: The Playbook, the Pitfalls, and Why I Still Use It
+---
+title: 'Bootstrapping a K8s Cluster with Ansible: The Playbook, the Pitfalls, and
+  Why I Still Use It'
+description: If you are reading this, you likely know that managing a bare-metal or
+  VM-based Kubernetes cluster manually is a nightmare. You need to handle OS updates
+pubDate: '2026-12-08'
+author: Yash
+tags:
+- automating
+- kubernetes
+- cluster
+- deployment
+slug: automating-kubernetes-cluster-deployment-with-ansible
+---
 
 If you are reading this, you likely know that managing a bare-metal or VM-based Kubernetes cluster manually is a nightmare. You need to handle OS updates, kernel parameters, firewall rules, and `kubeadm` state across multiple nodes. Terraform is great for provisioning the hardware, but Ansible shines when you need to configure the actual operating system state on those instances before handing them off to `kubeadm`.
 

@@ -1,4 +1,17 @@
-# Practical ZFS High Availability: Mirrors and Replication for Home Labs
+---
+title: 'Practical ZFS High Availability: Mirrors and Replication for Home Labs'
+description: There is a persistent myth in the home server community that ZFS supports
+  native high availability (HA) across multiple nodes simply by mounting the same
+  d
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- configuring
+- zfs
+- storage
+- pool
+slug: configuring-zfs-storage-pool-for-high-availability-in-home-servers
+---
 
 There is a persistent myth in the home server community that ZFS supports native high availability (HA) across multiple nodes simply by mounting the same dataset on both machines. It does not. Without an external cluster manager like Pacemaker and Corosync, or a shared storage backend like Ceph, attempting to write to the same ZFS pool from two physical nodes will result in immediate data corruption due to lock file conflicts (`.zfs/snapshot` locks) and metadata desynchronization.
 

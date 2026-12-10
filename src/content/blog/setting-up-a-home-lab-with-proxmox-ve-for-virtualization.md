@@ -1,3 +1,18 @@
+---
+title: Setting Up A Home Lab With Proxmox Ve For Virtualization
+description: I selected a dual-socket server chassis or a high-end desktop for this
+  build. For a single-node Proxmox VE (PVE) instance, the hardware requirements are
+  lo
+pubDate: '2026-12-08'
+author: Yash
+tags:
+- setting
+- home
+- lab
+- with
+slug: setting-up-a-home-lab-with-proxmox-ve-for-virtualization
+---
+
 ### Hardware Selection and Pre-installation Notes
 
 I selected a dual-socket server chassis or a high-end desktop for this build. For a single-node Proxmox VE (PVE) instance, the hardware requirements are loose, but specific components impact performance significantly. I used an AMD Ryzen 9 5900X with 32GB of DDR4 ECC memory. While unbuffered RAM is cheaper and works fine for most home labs, ECC memory is crucial if you plan to run ZFS without a dedicated scrub schedule or if you want to catch bit rot early.

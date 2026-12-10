@@ -1,3 +1,18 @@
+---
+title: Monitoring Home Server Performance With Prometheus And Grafana
+description: For a home server, you want low overhead and high visibility without
+  paying per-host fees. Zabbix is heavy on CPU and requires more management of agents.
+  D
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- monitoring
+- home
+- server
+- performance
+slug: monitoring-home-server-performance-with-prometheus-and-grafana
+---
+
 ### Architecture Decision: Why Prometheus Over Zabbix or Datadog?
 
 For a home server, you want low overhead and high visibility without paying per-host fees. Zabbix is heavy on CPU and requires more management of agents. Datadog is too expensive for a single instance unless you are comfortable with the free tier limits (which often restrict retention). Prometheus is pull-based, meaning it doesn't need agents installed on every target if you use exporters directly exposed on the host or container network. It stores time-series data in an efficient way and integrates natively with Grafana.

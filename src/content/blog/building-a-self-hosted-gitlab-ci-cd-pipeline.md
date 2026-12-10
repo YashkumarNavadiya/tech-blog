@@ -1,3 +1,17 @@
+---
+title: Building A Self Hosted Gitlab Ci Cd Pipeline
+description: Before spinning up GitLab, you need a Kubernetes cluster. For this guide,
+  I assume a managed K8s (EKS/GKE) or self-managed (k3s/rke2). If you are using `ki
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- building
+- self
+- hosted
+- gitlab
+slug: building-a-self-hosted-gitlab-ci-cd-pipeline
+---
+
 ## Infrastructure Prerequisites and Storage Strategy
 
 Before spinning up GitLab, you need a Kubernetes cluster. For this guide, I assume a managed K8s (EKS/GKE) or self-managed (k3s/rke2). If you are using `kind` for local dev, the advice below applies but note that the storage constraints differ significantly.

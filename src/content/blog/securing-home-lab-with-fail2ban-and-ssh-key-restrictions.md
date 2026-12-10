@@ -1,4 +1,17 @@
-# Hardening SSH and Fail2ban on a Debian Home Lab
+---
+title: Hardening SSH and Fail2ban on a Debian Home Lab
+description: Brute force attempts against SSH are inevitable if your home lab has
+  a public IP or is reachable via port forwarding. Relying solely on `PermitRootLogin
+  no
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- securing
+- home
+- lab
+- with
+slug: securing-home-lab-with-fail2ban-and-ssh-key-restrictions
+---
 
 Brute force attempts against SSH are inevitable if your home lab has a public IP or is reachable via port forwarding. Relying solely on `PermitRootLogin no` isn't enough; you need to eliminate password authentication entirely and implement rate limiting at the kernel or application level. Below is the hardened configuration stack I use for my primary bastion host, including specific failure modes encountered during deployment.
 

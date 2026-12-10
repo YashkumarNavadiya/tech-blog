@@ -1,4 +1,16 @@
-# Building a ZFS Home NAS: Implementation Notes and Pitfalls
+---
+title: 'Building a ZFS Home NAS: Implementation Notes and Pitfalls'
+description: This is not a tutorial on how to install TrueNAS, which handles this
+  out of the box. This is about building a custom Linux infrastructure where you control
+pubDate: '2026-12-08'
+author: Yash
+tags:
+- setting
+- zfs
+- based
+- home
+slug: setting-up-a-zfs-based-home-storage-array-for-nas
+---
 
 This is not a tutorial on how to install TrueNAS, which handles this out of the box. This is about building a custom Linux infrastructure where you control the kernel modules, the bootloader, and the service stack. We are using Debian 12 (Bookworm) with the ZFS filesystem package.
 

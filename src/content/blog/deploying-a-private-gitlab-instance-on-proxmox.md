@@ -1,4 +1,15 @@
-# Deploying a Private GitLab Instance on Proxmox VE: Implementation Notes
+---
+title: 'Deploying a Private GitLab Instance on Proxmox VE: Implementation Notes'
+description: '**Environment:** Proxmox VE 8.x, Debian Bookworm/Ubuntu LTS inside VM.'
+pubDate: '2026-12-08'
+author: Yash
+tags:
+- deploying
+- private
+- gitlab
+- instance
+slug: deploying-a-private-gitlab-instance-on-proxmox
+---
 
 **Environment:** Proxmox VE 8.x, Debian Bookworm/Ubuntu LTS inside VM.
 **Architecture:** Dedicated LXC or KVM VM (KVM recommended for isolation).

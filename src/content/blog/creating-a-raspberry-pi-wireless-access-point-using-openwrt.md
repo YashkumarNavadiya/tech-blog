@@ -1,3 +1,17 @@
+---
+title: Creating A Raspberry Pi Wireless Access Point Using Openwrt
+description: Before flashing an image, verify your hardware compatibility. The Raspberry
+  Pi 3 Model B and later have functional onboard WiFi (BCM43455A1). However, Open
+pubDate: '2026-12-09'
+author: Yash
+tags:
+- creating
+- raspberry
+- wireless
+- access
+slug: creating-a-raspberry-pi-wireless-access-point-using-openwrt
+---
+
 ### Hardware Reality Check
 
 Before flashing an image, verify your hardware compatibility. The Raspberry Pi 3 Model B and later have functional onboard WiFi (BCM43455A1). However, OpenWrt support for this chip is inconsistent across releases. For production use, a USB WiFi adapter with `kmod-brcmfmac` or `rtl88x2bu` drivers is often more stable than the Pi 4/5 onboard chip on older kernels.
