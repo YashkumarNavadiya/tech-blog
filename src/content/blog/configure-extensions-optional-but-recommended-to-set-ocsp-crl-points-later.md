@@ -1,0 +1,207 @@
+---
+title: Configure extensions (optional but recommended) to set OCSP/CRL points
+description: '**Project:** `infra-cluster-db-tls-mtls-v2`
+
+  **Status:** Production-ready (with caveats)
+
+  **Author:** SRE Team Lead
+
+  **Target Stack:** Debian 12 + PostgreSQL 16 +...'
+pubDate: '2026-12-23'
+tags:
+- engineering
+- tech-blog
+author: Yash
+slug: configure-extensions-optional-but-recommended-to-set-ocsp-crl-points-later
+---
+
+**Project:** `infra-cluster-db-tls-mtls-v2`
+**Status:** Production-ready (with caveats)
+**Author:** SRE Team Lead
+**Target Stack:** Debian 12 + PostgreSQL 16 + OpenSSL 3.0 + Nginx Ingress
+
+We just stood up a new tier-4 database cluster for the payments service. The requirements were non-negotiable: data at rest encryption, encrypted in-flight traffic, and strict mutual authentication (mTLS) between clients and the DB. We are not accepting self-signed certs with no verification here; that belongs in dev land only.
+
+Below is the implementation breakdown of how we got `app-service` to talk securely to `postgres-cluster`.
+
+### Architecture Overview
+The topology is simple but rigid:
+1.  **PostgreSQL Cluster:** Runs on a dedicated VPC subnet. No external access except via a specific load balancer port.
+2.  **Load Balancer:** Nginx ingress controller terminating TLS. It acts as the gateway for client connections and forwards them securely to the DB (internal mTLS).
+3.  **Client Apps:** Connect to the LB. They present their own client certificates (`client-ca.crt`, `app-cert.pem`, `app-key.pem`) issued by our internal PKI.
+
+### Step 1: PKI Generation Strategy
+We moved away from certbot/ACME for this because we need long-lived certs and strict revocation control via an internal CA, not Let's Encrypt. We used OpenSSL 3.0 features for cleaner config.
+
+**Directory Structure:**
+```text
+/ca-root          # Root CA private key (HSM-backed in prod, file here)
+/ca-root/certs    # Intermediate CAs and End-entity certs
+/db-ca            # CA specific for DB internal trust
+/clients          # App client certs
+/config           # Extensions configuration
+```
+
+**1. Create the Intermediate CA for the Database:**
+We do not issue directly from Root to avoid excessive chain depth in logs.
+```bash
+openssl genpkey -algorithm RSA \
+  -pkeyopt rsa_keygen_bits:4096 \
+  -out db-ca/ca.key
+
+openssl req -new -x509 -days 7300 \
+  -key db-ca/ca.key \
+  -sha256 -subj "/CN=Postgres DB Internal CA/O=CorpIT/OU=DBSecurity" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
+  -out db-ca/ca.crt
+
+# Configure extensions (optional but recommended) to set OCSP/CRL points later
+echo "crl_reason = keyCompromise" >> db-ca/ca.ext
+```
+
+**2. Create the Server Certificate:**
+The DB server cert must match the hostname clients will resolve (e.g., `pg-primary.internal.corp`). Crucially, we use the SAN extension because SNI is required.
+
+```bash
+# Generate CSR
+openssl genpkey -algorithm RSA \
+  -pkeyopt rsa_keygen_bits:4096 \
+  -out pg-server.key
+
+openssl req -new \
+  -key pg-server.key \
+  -subj "/CN=pg-primary.internal.corp" \
+  -addext "subjectAltName=DNS:pg-primary.internal.corp,DNS:pg-secondary.internal.corp" \
+  -req -in pg-server.csr.txt > pg-server.csr
+
+# Sign with Intermediate CA
+openssl x509 -req \
+  -in pg-server.csr \
+  -CA db-ca/ca.crt \
+  -CAkey db-ca/ca.key \
+  -CAcreateserial \
+  -days 7300 -sha256 \
+  -out pg-server.crt
+```
+
+### Step 2: PostgreSQL Configuration
+Modifying `postgresql.conf` is the boring part but critical. We are disabling SSL mode negotiation (`requirecert`) to force clients that don't have valid certs to fail immediately, preventing downgrade attacks.
+
+**File:** `/etc/postgresql/16/main/conf.d/tls-mtls.conf`
+```conf
+# Encryption settings
+ssl = on
+ssl_cert_file = '/var/lib/postgresql/ssl/server.crt'
+ssl_key_file = '/var/lib/postgresql/ssl/server.key'
+
+# CRITICAL: Force client certificates
+ssl_min_protocol_version = 'TLSv1.2'
+ssl_prefer_server_ciphers = on
+ssl_ca_file = '/var/lib/postgresql/ssl/root-ca.crt' # The CA that signed the app certs
+
+# Connection settings
+max_connections = 300
+
+# Logging for auditing failed auth attempts (watch out for disk usage)
+# ssl_prefer_server_ciphers = on is set above
+```
+
+**Restart:**
+```bash
+systemctl restart postgresql-16
+```
+*Self-Correction Note:* If you forget to update `ssl_ca_file` in the config, any app connecting without a valid chain signed by that specific CA will get `SSL error code: certificate verify failed`. We catch this quickly during CI/CD integration tests, but in production ops, it usually shows up in `pg.log` as "FATAL: could not load certificate".
+
+### Step 3: Nginx Ingress Configuration
+The Nginx ingress sits at the edge. It terminates TLS from the internet (or VPC peering) and speaks mTLS to Postgres.
+
+**1. Generate Cert for Nginx Edge:**
+Assume we use an ACME server or internal CA here too. For this example, let's assume `nginx-cert.crt` and `nginx-cert.key` are generated by the PKI team.
+
+**2. The Server Block (`/etc/nginx/sites-available/db-ingress`):**
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name db-cluster.internal.corp;
+
+    # Client Certificate Verification (mTLS)
+    ssl_verify_client on;                    # Force mutual auth
+    ssl_client_certificate /etc/nginx/certs/root-ca.crt;
+    ssl_crl verify_fail;                    # Check CRL if enabled
+
+    # SSL Chain for the edge termination
+    ssl_certificate     /etc/nginx/certs/edge-chain.pem;
+    ssl_certificate_key /etc/nginx/certs/edge-key.pem;
+    
+    # Hardening
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384;
+    ssl_prefer_server_ciphers off;
+
+    # Upstream to DB
+    location / {
+        # Forward client CA to backend so DB can verify if needed, 
+        # OR just pass through the connection.
+        proxy_pass http://upstream-db:5432;
+        proxy_ssl on;
+        proxy_ssl_certificate /etc/nginx/certs/proxy-client-cert.pem;
+        proxy_ssl_certificate_key /etc/nginx/certs/proxy-client-key.pem;
+        proxy_ssl_trusted_certificate /etc/nginx/certs/root-ca.crt;
+        proxy_verify_depth 2; # Allow chain: App -> Intermediate -> Root
+        
+        # Important: Forward the original client cert to backend for audit/logging
+        proxy_set_header X-Client-Cert $ssl_client_cert;
+    }
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/cdn; # Handle ACME challenge if using edge cert renewal
+    }
+}
+```
+
+**Failure Mode Check:** If `proxy_ssl_trusted_certificate` does not contain the Root CA used to sign the *app* certificates, Nginx returns 403 Forbidden immediately. This is intentional—we don't want random devices hitting this port.
+
+### Step 4: Client-Side Configuration (The App)
+This is often where things break in staging but works in prod because teams forget the CA bundle. The application library (e.g., psycopg2, Golang `database/sql`, Java JDBC) needs three things:
+1.  Path to Root CA (`sslrootcert`)
+2.  Client Certificate (`sslclientcert`)
+3.  Client Private Key (`sslkey`)
+
+**Example Environment Variables:**
+```bash
+export PGHOST=db-cluster.internal.corp
+export PGPORT=443
+export SSLROOTCERT=/etc/ssl/certs/root-ca.crt
+export SSLCLIENTCERT=/etc/ssl/certs/app-certs/client-cert.pem
+export SSLKEY=/etc/ssl/certs/app-certs/client-key.pem
+```
+
+**The "Verify-Fail" Trap:**
+Many developers use `connection_string=host=...&sslmode=require`. This tells the driver to *ask* for a cert if the server asks, but some drivers (like older psycopg2 versions) will throw an exception if they can't find a config file unless explicitly told where keys are.
+*   **Recommendation:** Hardcode the path in the app startup script or use a secure vault (Vault Agent Injector / AWS Secrets Manager). Never store keys in plain text env vars without encryption at rest.
+
+### Critical Failure Modes & Debugging
+
+**1. The "Bad CA" Loop**
+If you mix up which CA signed the server cert vs. the client certs, connections fail instantly.
+*   *Symptom:* `SSL error: certificate verify failed (SSL: CERTIFICATE_VERIFY_FAILED)` or Nginx logs showing `client certificate of <ip> failed SSL handshake`.
+*   *Debug:* Run `openssl s_client -connect host:port -showcerts` from the client machine. Check the chain depth. Ensure the Root CA is trusted by both the OS (for mTLS) and Postgres config.
+
+**2. Certificate Expiry Rotation**
+With 7300-day certs, you get lazy. But if your internal CA key expires or gets compromised, you need to revoke *all* issued keys instantly.
+*   *Strategy:* Use a short validity period for the Intermediate CA (1 year) even if End-Entity certs are long-lived? No, standard practice: Root CA = 20-30 years, Intermediate = 5 years, End Entity = 1 year or less.
+*   *Action Plan:* Automate renewal using your PKI's API (HashiCorp Vault Auth Method / CFSSL). Set up a cron job that checks `openssl x509 -enddate`.
+
+**3. Time Drift**
+mTLS is useless if clocks are off. Postgres will reject certs signed by CAs with a clock skew greater than the allowed tolerance (usually ~1 minute depending on OpenSSL version and CA extensions).
+*   *Fix:* Ensure `chrony` or `ntpd` is running on all DB, Nginx, and Client nodes. If you switch from NTP to hardware clocks, test connections immediately after reboot.
+
+**4. Performance Hit**
+TLS 1.3 with ECDHE adds latency (0.5ms - 2ms extra round trip for the handshake). Inside a VPC with strong peering, this is negligible (<5% increase). However, `SSL_verify_client on` forces every single connection to perform an X.509 verify before accepting data.
+*   *Mitigation:* Use HTTP/2 push or async IO libraries that handle handshakes better. Don't worry about CPU overhead unless you are doing millions of concurrent short-lived connections (like a chat service). For OLTP, the security cost is worth the latency hit.
+
+### Final Critique of Our Design
+We chose **mTLS everywhere** (Edge and Internal). The critique? Over-engineering for web apps that just need `https`.
+*   *Why we did it:* We wanted to kill "broken pipe" attacks where attackers spoof the IP but use a stolen old cert. With mTLS, if they don't have the private key in their hardware token, they can't talk.
+*   *The Cost:* Debugging becomes harder. `curl` stops working easily because it doesn't have client certs configured by default. You need tools like `curl --cacert ... --cert ... --key ...`.
+*   *Verdict:* For databases handling PII/Financial data, this is the only acceptable path. Do not skip this step just to make "it easier for devs." Make it a CI block. If it doesn't deploy with a valid cert bundle in the image, it doesn't go to staging.
